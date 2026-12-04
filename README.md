@@ -4,6 +4,8 @@
 ![python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)
 ![license](https://img.shields.io/badge/license-MIT-3fb950)
 
+### ▶ [try it live: watch the scheduler serve 500 requests in your browser](https://suryaj13.github.io/nano-infer/)
+
 **A small LLM inference engine, built from scratch to understand vLLM from the inside.** I'm building it in layers: the scheduler and paged KV cache bookkeeping first (pure Python, fully tested), then a PyTorch model runner, then custom CUDA kernels.
 
 ## results so far
@@ -60,6 +62,7 @@ flowchart LR
 - **`block_manager.py`**: KV memory is split into fixed blocks. Each sequence gets a block table, and grabs a new block only when a token crosses a block boundary. No max-length reservation means almost no fragmentation.
 - **`scheduler.py`**: prefill-first continuous batching. Finished sequences leave every step. When decode runs out of blocks, the newest sequence gets preempted and requeued for recompute.
 - **`simulate.py`**: a model-free comparison against static batching.
+- **`docs/`**: the [live simulator](https://suryaj13.github.io/nano-infer/), a line-for-line JS port of the scheduler. `tests/test_web_parity.py` checks that it reproduces the Python numbers exactly.
 
 ## roadmap
 
