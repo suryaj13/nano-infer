@@ -17,12 +17,15 @@ def test_allocate_rounds_up_to_blocks():
 def test_append_slot_only_grabs_block_on_boundary():
     bm = BlockManager(num_blocks=8, block_size=4)
     s = seq(3)
-    bm.allocate(s)  # 1 block, slots 0..3, 3 used
-    bm.append_slot(s)  # token at pos 3 fits in the same block
-    s.append(7)
-    assert len(bm.tables[s.id]) == 1
-    bm.append_slot(s)  # pos 4 -> new block
-    assert len(bm.tables[s.id]) == 2
+    bm.allocate(s)  # 1 block, slots 0..3, positions 0..2 written by prefill
+    s.append(7)  # sampled token, position 3: decode will write its K/V
+    bm.append_slot(s)
+    assert len(bm.tables[s.id]) == 1  # still fits in block 0
+    s.append(8)  # position 4
+    bm.append_slot(s)
+    assert len(bm.tables[s.id]) == 2  # crossed the boundary -> new block
+    bm.append_slot(s)
+    assert len(bm.tables[s.id]) == 2  # idempotent: no growth without a new token
 
 
 def test_slots_map_through_block_table():

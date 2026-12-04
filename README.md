@@ -4,11 +4,32 @@
 ![python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)
 ![license](https://img.shields.io/badge/license-MIT-3fb950)
 
-### ▶ [try it live: watch the scheduler serve 500 requests in your browser](https://suryaj13.github.io/nano-infer/)
+### ▶ [try it live: a real transformer serving 32 requests at once, in your browser](https://suryaj13.github.io/nano-infer/)
 
-**A small LLM inference engine, built from scratch to understand vLLM from the inside.** I'm building it in layers: the scheduler and paged KV cache bookkeeping first (pure Python, fully tested), then a PyTorch model runner, then custom CUDA kernels.
+**A small LLM inference engine, built from scratch to understand vLLM from the inside.** It has a paged KV cache, a continuous-batching scheduler with preemption, and a PyTorch model runner serving a GPT I trained myself. Custom CUDA kernels are next.
 
-## results so far
+## real model, real tokens/sec
+
+I trained a 0.8M-parameter GPT on TinyShakespeare (`scripts/train_tiny.py`, val loss 1.55) and served it through the engine. The paged KV cache lives in one tensor per layer, and attention gathers K/V through each sequence's block table. Here are the same 64 requests (4,219 output tokens) through three policies:
+
+![real serving](assets/serving.png)
+
+| policy | tokens/sec | forward passes |
+|---|---|---|
+| one request at a time | 1,262 | 4,219 |
+| static batching (HF `generate` style) | 1,792 | 713 |
+| **continuous batching on the paged KV cache** | **4,023** | **381** |
+
+**2.25x the throughput of static batching, 3.19x one-at-a-time, and all three produce token-for-token identical outputs.** That's median of 5 runs on a 2-core cloud CPU, no GPU. `tests/test_model_runner.py` checks that paged decoding matches naive full recomputation exactly, including runs where the cache is so small it preempts and recomputes.
+
+```bash
+pip install -e ".[gpu,dev]"
+python scripts/bench_serving.py --requests 64 --batch 16
+```
+
+**A real model caught a bug the simulator couldn't.** The first time the runner wrote K/V through the block tables, it crashed. The `BlockManager` had an off-by-one: the token sampled right after prefill never got a slot reserved. A model-free simulation only counts slots, so it never noticed, but a real model writes into them. The fix ([`block_manager.py`](src/nanoinfer/block_manager.py)) left the 2.69x headline unchanged and moved the memory-pressure run from 200 to 212 preemptions.
+
+## scheduler simulation (500 requests)
 
 Simulated workload: 500 requests, prompts 16–512 tokens, long-tailed outputs (mean ~120 tokens), batch size 32.
 
@@ -16,7 +37,7 @@ Simulated workload: 500 requests, prompts 16–512 tokens, long-tailed outputs (
 |---|---|---|---|---|
 | static batching | 7765 | 7.69 | 23.9% | 0 |
 | **continuous batching** | **2891** | **20.65** | **75.1%** | 0 |
-| continuous, KV cache squeezed to 400 blocks | 4477 | 13.34 | 44.9% | 200 |
+| continuous, KV cache squeezed to 400 blocks | 4482 | 13.32 | 44.9% | 212 |
 
 ![forward passes](assets/forward_passes.png)
 
@@ -62,14 +83,18 @@ flowchart LR
 - **`block_manager.py`**: KV memory is split into fixed blocks. Each sequence gets a block table, and grabs a new block only when a token crosses a block boundary. No max-length reservation means almost no fragmentation.
 - **`scheduler.py`**: prefill-first continuous batching. Finished sequences leave every step. When decode runs out of blocks, the newest sequence gets preempted and requeued for recompute.
 - **`simulate.py`**: a model-free comparison against static batching.
-- **`docs/`**: the [live simulator](https://suryaj13.github.io/nano-infer/), a line-for-line JS port of the scheduler. `tests/test_web_parity.py` checks that it reproduces the Python numbers exactly.
+- **`model.py` / `model_runner.py`**: the GPT, and serving it through the paged KV cache (prefill writes K/V for every token, decode gathers K/V through block tables).
+- **`docs/`**: the [live demo](https://suryaj13.github.io/nano-infer/) (real model) and the [500-request simulator](https://suryaj13.github.io/nano-infer/sim.html). `tests/test_web_parity.py` checks that the JS scheduler reproduces the Python numbers exactly and that the JS model matches PyTorch's logits and greedy tokens.
 
 ## roadmap
 
 - [x] paged KV block manager
 - [x] continuous batching scheduler with preemption
 - [x] static vs continuous simulator
-- [ ] PyTorch model runner (Qwen2.5-0.5B), tokens/sec vs HF `generate`
+- [x] PyTorch model runner on the paged KV cache, exactness tests vs full recompute
+- [x] real tokens/sec: continuous vs static vs one-at-a-time
+- [x] in-browser serving of the real model (JS port, logit parity with PyTorch)
+- [ ] serve a pretrained model (Qwen2.5-0.5B) on a GPU, tokens/sec vs vLLM
 - [ ] paged attention kernel (Triton first, then CUDA)
 - [ ] prefix caching with ref-counted shared blocks
 - [ ] chunked prefill to stop long prompts from stalling decode

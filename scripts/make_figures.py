@@ -194,16 +194,44 @@ def gif_blocks(trace: Trace, num_blocks: int) -> None:
     plt.close(fig)
 
 
-def banner(static: Trace, cont: Trace, out: str, size: tuple[float, float]) -> None:
+def fig_serving() -> dict:
+    import json
+
+    sv = json.loads((ASSETS / "serving.json").read_text())
+    rows = sv["rows"]
+    colors = [MUTED, ORANGE, GREEN]
+    fig, ax = plt.subplots(figsize=(12, 3.9))
+    for i, (r, c) in enumerate(zip(rows, colors, strict=True)):
+        y = len(rows) - 1 - i
+        ax.barh(y, r["tok_per_s"], color=c, height=0.6)
+        ax.text(r["tok_per_s"] + 40, y, f"{r['tok_per_s']:,.0f} tok/s  ·  {r['forward_passes']:,} passes",
+                va="center", fontsize=12, fontweight="bold")
+    ax.set_yticks(range(len(rows))[::-1], [r["policy"] for r in rows])
+    ax.set_xlim(0, rows[-1]["tok_per_s"] * 1.45)
+    ax.grid(axis="x", alpha=0.6)
+    ax.set_axisbelow(True)
+    m = sv["model"]
+    ax.set_title(f"real model serving: {sv['requests']} requests, {rows[0]['tokens']:,} tokens, same outputs from all three",
+                 loc="left", fontsize=15, fontweight="bold", pad=12)
+    fig.text(0.01, 0.02, f"{m['params'] / 1e6:.2f}M-param GPT trained on TinyShakespeare (val loss {m['val_loss']}) · "
+             f"batch {sv['batch']} · median of {sv['repeats']} runs · {sv['hardware']}",
+             fontsize=9.5, color=MUTED)
+    fig.tight_layout(rect=(0, 0.05, 1, 1))
+    fig.savefig(ASSETS / "serving.png", dpi=160)
+    plt.close(fig)
+    return sv
+
+
+def banner(static: Trace, cont: Trace, out: str, size: tuple[float, float], sv: dict) -> None:
     fig = plt.figure(figsize=size)
-    ratio = len(static.active) / len(cont.active)
+    ratio = sv["speedup_vs_static"]
     fig.text(0.05, 0.72, "nano-infer", fontsize=54, fontweight="bold")
     fig.text(0.05, 0.56, "an LLM inference engine, built from scratch", fontsize=20,
              color=MUTED)
-    fig.text(0.05, 0.40, "paged KV cache · continuous batching · preemption · CUDA next",
+    fig.text(0.05, 0.40, "serves a real GPT · paged KV cache · continuous batching",
              fontsize=14, color=BLUE, family="DejaVu Sans Mono")
     fig.text(0.05, 0.13, f"{ratio:.2f}x", fontsize=46, fontweight="bold", color=GREEN)
-    fig.text(0.05 + 0.024 * size[0] / 12 * 7.2, 0.155, "fewer forward passes than static batching",
+    fig.text(0.05 + 0.024 * size[0] / 12 * 7.2, 0.155, "tokens/sec vs static batching (real model)",
              fontsize=16, color=FG)
     ax = fig.add_axes([0.62, 0.30, 0.34, 0.5])
     n = 1500
@@ -235,8 +263,9 @@ def main() -> None:
     fig_passes(static, cont, squeezed)
     fig_kv_pressure(squeezed)
     gif_blocks(squeezed, 400)
-    banner(static, cont, "banner.png", (12.8, 4.0))
-    banner(static, cont, "social_preview.png", (12.8, 6.4))
+    sv = fig_serving()
+    banner(static, cont, "banner.png", (12.8, 4.0), sv)
+    banner(static, cont, "social_preview.png", (12.8, 6.4), sv)
     print("wrote", sorted(p.name for p in ASSETS.iterdir()))
 
 

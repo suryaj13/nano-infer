@@ -9,7 +9,7 @@ authors = [{ name = "Surya Jagarlamudi", email = "tosuryaj@gmail.com" }]
 dependencies = []
 
 [project.optional-dependencies]
-gpu = ["torch>=2.3", "transformers>=4.44"]
+gpu = ["torch>=2.3"]
 dev = ["pytest>=8", "ruff>=0.5"]
 viz = ["matplotlib>=3.8", "pillow>=10"]
 
