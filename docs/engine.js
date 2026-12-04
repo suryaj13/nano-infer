@@ -33,7 +33,7 @@ export class BlockManager {
   get numFree() { return this.free_.length; }
   blocksNeeded(n) { return Math.ceil(n / this.blockSize); }
   canAllocate(seq) { return this.blocksNeeded(seq.numTokens) <= this.numFree; }
-  needsNewBlock(seq) { return seq.numTokens % this.blockSize === 0; }
+  needsNewBlock(seq) { return this.blocksNeeded(seq.numTokens) > this.tables.get(seq.id).length; }
   canAppend(seq) { return !this.needsNewBlock(seq) || this.numFree > 0; }
   allocate(seq) {
     if (this.tables.has(seq.id)) throw new Error(`seq ${seq.id} already allocated`);

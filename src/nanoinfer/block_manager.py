@@ -37,8 +37,13 @@ class BlockManager:
         return self.blocks_needed(seq.num_tokens) <= self.num_free
 
     def needs_new_block(self, seq: Sequence) -> bool:
-        """True if the *next* token lands at the start of a fresh block."""
-        return seq.num_tokens % self.block_size == 0
+        """True if the sequence's tokens no longer fit in the blocks it owns.
+
+        Decode writes K/V for the newest token (position num_tokens - 1), so the table must
+        cover num_tokens positions. (An earlier version checked `num_tokens % block_size == 0`,
+        which skipped the token sampled right after prefill; the real model runner caught it.)
+        """
+        return self.blocks_needed(seq.num_tokens) > len(self.tables[seq.id])
 
     def can_append(self, seq: Sequence) -> bool:
         return not self.needs_new_block(seq) or self.num_free > 0
