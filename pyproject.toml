@@ -1,0 +1,30 @@
+[project]
+name = "nano-infer"
+version = "0.1.0"
+description = "A small LLM inference engine: paged KV cache, continuous batching, then CUDA kernels."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Surya Jagarlamudi", email = "tosuryaj@gmail.com" }]
+dependencies = []
+
+[project.optional-dependencies]
+gpu = ["torch>=2.3", "transformers>=4.44"]
+dev = ["pytest>=8", "ruff>=0.5"]
+
+[project.scripts]
+nanoinfer-sim = "nanoinfer.simulate:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
