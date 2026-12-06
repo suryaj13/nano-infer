@@ -4,7 +4,9 @@
 ![python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)
 ![license](https://img.shields.io/badge/license-MIT-3fb950)
 
-### ▶ [try it live: a real transformer serving 32 requests at once, in your browser](https://suryaj13.github.io/nano-infer/)
+### ▶ [try it live: static vs continuous batching, raced on a real transformer in your browser](https://suryaj13.github.io/nano-infer/)
+
+[![the race: both policies serving the same 32 requests, one forward pass per tick each](assets/race.png)](https://suryaj13.github.io/nano-infer/)
 
 **A small LLM inference engine, built from scratch to understand vLLM from the inside.** It has a paged KV cache, a continuous-batching scheduler with preemption, and a PyTorch model runner serving a GPT I trained myself. Custom CUDA kernels are next.
 
@@ -102,7 +104,18 @@ flowchart LR
 - **`scheduler.py`**: prefill-first continuous batching. Finished sequences leave every step. When decode runs out of blocks, the newest sequence gets preempted and requeued for recompute.
 - **`simulate.py`**: a model-free comparison against static batching.
 - **`model.py` / `model_runner.py`**: the GPT, and serving it through the paged KV cache (prefill writes K/V for every token, decode gathers K/V through block tables).
-- **`docs/`**: the [live demo](https://suryaj13.github.io/nano-infer/) (real model) and the [500-request simulator](https://suryaj13.github.io/nano-infer/sim.html). `tests/test_web_parity.py` checks that the JS scheduler reproduces the Python numbers exactly and that the JS model matches PyTorch's logits and greedy tokens.
+- **`web/`**: the [live demo](https://suryaj13.github.io/nano-infer/). `web/src/engine/` is a plain-JavaScript port of the block manager, scheduler and model runner; the React app around it has three views: the [race](https://suryaj13.github.io/nano-infer/) (both policies serving the same 32 requests in lockstep on the real model), a [playground](https://suryaj13.github.io/nano-infer/#playground) and the [500-request simulator](https://suryaj13.github.io/nano-infer/#simulator). `tests/test_web_parity.py` checks that the JS scheduler reproduces the Python numbers exactly, that the JS model matches PyTorch's logits and greedy tokens, and that the race's claims hold (same text from both policies, with or without preemption).
+
+## the demo site
+
+```bash
+cd web
+npm install
+npm run dev      # local dev server
+npm run build    # writes the static site to ../docs, which GitHub Pages serves
+```
+
+The built site in `docs/` is committed, so rebuild before pushing a change to `web/`. UI components are vendored as source under `web/src`: [BoardUI](https://www.boardui.com) (controls and design tokens, MIT), [React Bits](https://reactbits.dev) (split-flap board, status marks, count-up) and [Animate UI](https://animate-ui.com) (sliding number). Their licence files sit next to the code. Type is IBM Plex (OFL).
 
 ## roadmap
 

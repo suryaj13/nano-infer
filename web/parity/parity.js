@@ -1,8 +1,8 @@
-// node docs/parity.js -> prints the README numbers computed by the JS port
+// node web/parity/parity.js -> prints the README numbers computed by the JS port
 import { readFileSync } from "node:fs";
-import { runContinuous, runStatic } from "./engine.js";
+import { runContinuous, runStatic } from "../src/engine/engine.js";
 
-const reqs = JSON.parse(readFileSync(new URL("./readme_workload.json", import.meta.url)));
+const reqs = JSON.parse(readFileSync(new URL("../public/readme_workload.json", import.meta.url)));
 const s = runStatic(reqs, 32);
 const c = runContinuous(reqs, 32, 2048);
 const q = runContinuous(reqs, 32, 400);
