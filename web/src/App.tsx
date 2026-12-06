@@ -38,7 +38,7 @@ export function App() {
       <footer className="flex flex-wrap gap-x-6 gap-y-1.5 border-t border-separator-border px-4 py-5 text-body-regular text-text-secondary sm:px-7">
         <span className="mr-auto">Built by <a className="text-text-primary underline-offset-2 hover:underline" href="https://github.com/suryaj13">Surya Jagarlamudi</a>. Engine in Python and PyTorch; this page runs a JavaScript port that CI checks against it.</span>
         <a className="hover:text-text-primary" href="https://suryaj13.github.io/rag-eval-engine/">rag-eval-engine</a>
-        <a className="hover:text-text-primary" href="https://suryaj13.github.io/max-exploit/">GTOxploit</a>
+        <a className="hover:text-text-primary" href="https://suryaj13.github.io/max-exploit/">max-exploit</a>
         <a className="hover:text-text-primary" href="https://suryaj13.github.io/nano-solver/">nano-solver</a>
       </footer>
     </div>
