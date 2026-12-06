@@ -1,0 +1,43 @@
+{
+  "requests": 64,
+  "batch": 16,
+  "threads": 2,
+  "repeats": 5,
+  "hardware": "2-core cloud CPU, PyTorch, no GPU",
+  "model": {
+    "params": 801664,
+    "steps": 5200,
+    "ctx": 256,
+    "val_loss": 1.5507,
+    "train_loss": 1.3214,
+    "dataset": "tinyshakespeare"
+  },
+  "rows": [
+    {
+      "policy": "one request at a time",
+      "tokens": 4219,
+      "seconds": 3.34,
+      "tok_per_s": 1261.6,
+      "forward_passes": 4219,
+      "preemptions": 0
+    },
+    {
+      "policy": "static batching",
+      "tokens": 4219,
+      "seconds": 2.35,
+      "tok_per_s": 1791.8,
+      "forward_passes": 713,
+      "preemptions": 0
+    },
+    {
+      "policy": "continuous batching (paged KV)",
+      "tokens": 4219,
+      "seconds": 1.05,
+      "tok_per_s": 4023.2,
+      "forward_passes": 381,
+      "preemptions": 0
+    }
+  ],
+  "speedup_vs_static": 2.25,
+  "speedup_vs_one": 3.19
+}
