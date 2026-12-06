@@ -38,6 +38,7 @@ class Scheduler:
         self.waiting: deque[Sequence] = deque()
         self.running: list[Sequence] = []
         self.num_preemptions = 0
+        self.num_prefill_tokens = 0  # tokens actually run through prefill (cache hits excluded)
 
     def add(self, seq: Sequence) -> None:
         if self.blocks.blocks_needed(seq.num_tokens + seq.max_new_tokens) > self.blocks.num_blocks:
@@ -55,12 +56,15 @@ class Scheduler:
         budget = self.max_prefill_tokens
         while self.waiting and len(self.running) + len(batch.prefill) < self.max_num_seqs:
             seq = self.waiting[0]
-            if seq.num_tokens > budget or not self.blocks.can_allocate(seq):
+            # with prefix caching, only the uncached suffix costs prefill compute
+            cost = self.blocks.uncached_tokens(seq)
+            if cost > budget or not self.blocks.can_allocate(seq):
                 break
             self.waiting.popleft()
             self.blocks.allocate(seq)
             seq.status = Status.RUNNING
-            budget -= seq.num_tokens
+            budget -= cost
+            self.num_prefill_tokens += cost
             batch.prefill.append(seq)
         if batch.prefill:
             self.running.extend(batch.prefill)
