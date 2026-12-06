@@ -6,6 +6,8 @@
 
 ### ▶ [try it live: static vs continuous batching, raced on a real transformer in your browser](https://suryaj13.github.io/nano-infer/)
 
+[![the race: both policies serving the same 32 requests, one forward pass per tick each](assets/race.png)](https://suryaj13.github.io/nano-infer/)
+
 **A small LLM inference engine, built from scratch to understand vLLM from the inside.** It has a paged KV cache, a continuous-batching scheduler with preemption, and a PyTorch model runner serving a GPT I trained myself. Custom CUDA kernels are next.
 
 ## real model, real tokens/sec
