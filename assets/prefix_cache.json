@@ -1,0 +1,30 @@
+{
+  "requests": 64,
+  "batch": 16,
+  "system_len": 160,
+  "seed": 0,
+  "repeats": 5,
+  "threads": 2,
+  "prompt_tokens": 11729,
+  "hardware": "cloud CPU, PyTorch, no GPU",
+  "rows": [
+    {
+      "policy": "no prefix cache",
+      "prefill_tokens": 11729,
+      "hit_rate": 0.0,
+      "seconds": 0.549,
+      "tok_per_s": 3115.4,
+      "forward_passes": 166
+    },
+    {
+      "policy": "prefix cache",
+      "prefill_tokens": 1649,
+      "hit_rate": 0.859,
+      "seconds": 0.477,
+      "tok_per_s": 3585.7,
+      "forward_passes": 166
+    }
+  ],
+  "prefill_reduction": 7.11,
+  "speedup": 1.15
+}
