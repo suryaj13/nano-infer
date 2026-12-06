@@ -1,4 +1,4 @@
-"""Export the trained checkpoint for the browser: docs/model/manifest.json + weights.bin (f32).
+"""Export the trained checkpoint for the browser: web/public/model/manifest.json + weights.bin (f32).
 
     python scripts/export_web_model.py
 """
@@ -18,7 +18,7 @@ from nanoinfer.model import load
 
 
 def main(ckpt: str = str(ROOT / "models" / "tiny-shakespeare.pt"),
-         out: str = str(ROOT / "docs" / "model")) -> None:
+         out: str = str(ROOT / "web" / "public" / "model")) -> None:
     model, tok, meta = load(ckpt)
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
