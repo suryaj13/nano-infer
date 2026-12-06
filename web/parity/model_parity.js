@@ -1,7 +1,7 @@
-// node docs/model_parity.js <model dir> <prompt> <n> -> last-prompt logits + greedy continuation
+// node web/parity/model_parity.js <model dir> <prompt> <n> -> last-prompt logits + greedy continuation
 import { readFileSync } from "node:fs";
-import { BlockManager, Sequence } from "./engine.js";
-import { PagedRunner, TinyGPT, makeSampler } from "./model.js";
+import { BlockManager, Sequence } from "../src/engine/engine.js";
+import { PagedRunner, TinyGPT, makeSampler } from "../src/engine/model.js";
 
 const [dir, prompt, n] = process.argv.slice(2);
 const manifest = JSON.parse(readFileSync(`${dir}/manifest.json`, "utf8"));
