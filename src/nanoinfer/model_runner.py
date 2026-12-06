@@ -54,18 +54,30 @@ class ModelRunner:
 
     @torch.no_grad()
     def prefill(self, seq: Sequence) -> torch.Tensor:
-        """Run every token of `seq` (prompt + anything generated before a preemption)."""
+        """Run every token of `seq` (prompt + anything generated before a preemption).
+
+        With prefix caching, the first `start` tokens already have K/V in shared blocks, so
+        only tokens start..n-1 go through the model; their queries attend over the cached K/V
+        gathered through the block table plus their own (causally).
+        """
         m = self.model
         n = seq.num_tokens
-        ids = torch.tensor(seq.tokens)
-        x = m.wte(ids) + m.wpe(torch.arange(n))
-        slots = self.cache.slots(seq, 0, n)
+        start = self.cache.bm.num_cached_tokens(seq)
+        ids = torch.tensor(seq.tokens[start:])
+        x = m.wte(ids) + m.wpe(torch.arange(start, n))
+        new_slots = self.cache.slots(seq, start, n)
+        all_slots = self.cache.slots(seq, 0, n) if start else new_slots
+        # query i sits at position start+i and may see key positions 0..start+i
+        mask = (torch.arange(n)[None, :] <= torch.arange(start, n)[:, None]) if start else None
         for li, blk in enumerate(m.blocks):
             q, k, v = _layer_qkv(blk, x)
-            self.cache.k[li][slots], self.cache.v[li][slots] = k, v
+            self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
+            if start:
+                k, v = self.cache.k[li][all_slots], self.cache.v[li][all_slots]
             y = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1),
-                                               v.transpose(0, 1), is_causal=True)
-            x = x + blk.proj(y.transpose(0, 1).reshape(n, -1))
+                                               v.transpose(0, 1), attn_mask=mask,
+                                               is_causal=mask is None)
+            x = x + blk.proj(y.transpose(0, 1).reshape(n - start, -1))
             x = x + blk.mlp(x)
         return m.logits(x[-1])
 
@@ -120,6 +132,8 @@ class ServeStats:
     forward_passes: int
     preemptions: int = 0
     outputs: dict = field(default_factory=dict, repr=False)
+    prefill_tokens: int = 0  # tokens actually run through prefill
+    prefix_hit_rate: float = 0.0
 
     @property
     def tok_per_s(self) -> float:
@@ -127,8 +141,9 @@ class ServeStats:
 
 
 def serve_continuous(model: GPT, requests: list[tuple[list[int], int]], max_num_seqs: int = 32,
-                     num_blocks: int = 512, block_size: int = 16, **sampling) -> ServeStats:
-    bm = BlockManager(num_blocks, block_size)
+                     num_blocks: int = 512, block_size: int = 16,
+                     enable_prefix_caching: bool = False, **sampling) -> ServeStats:
+    bm = BlockManager(num_blocks, block_size, enable_prefix_caching=enable_prefix_caching)
     sched = Scheduler(bm, max_num_seqs=max_num_seqs, max_prefill_tokens=4096)
     runner = ModelRunner(model, PagedKVCache(model, bm), **sampling)
     seqs = []
@@ -143,7 +158,8 @@ def serve_continuous(model: GPT, requests: list[tuple[list[int], int]], max_num_
         passes += 1
     return ServeStats("continuous batching (paged KV)", len(requests),
                       sum(len(s.output) for s in seqs), time.perf_counter() - t0, passes,
-                      sched.num_preemptions, {i: s.output for i, s in enumerate(seqs)})
+                      sched.num_preemptions, {i: s.output for i, s in enumerate(seqs)},
+                      sched.num_prefill_tokens, bm.prefix_hit_rate)
 
 
 def serve_static(model: GPT, requests: list[tuple[list[int], int]], batch_size: int = 32,
