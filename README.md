@@ -65,6 +65,23 @@ Squeeze the cache to 400 blocks and it averages ~97% block utilization until the
 
 ![kv pressure](assets/kv_pressure.png)
 
+## prefix caching
+
+Chat traffic repeats itself: every request starts with the same system prompt. With `enable_prefix_caching=True`, every full KV block is keyed by a chained hash of (previous block's hash, this block's tokens), so a hash names the whole prefix. A new request whose leading blocks hash to cached ones points its block table at those physical blocks (ref-counted) and prefill only runs the uncached suffix, attending over the cached K/V through the block table. Blocks whose ref count hits zero keep their K/V and stay findable until memory runs out, then the least recently freed one is evicted. Shared blocks are always full, and decode only writes into a sequence's private last block, so no copy-on-write is needed.
+
+Same trained GPT, 64 requests sharing a 160-token prefix plus an 8–40 token suffix (11,729 prompt tokens, 1,711 output tokens), continuous batching at batch 16, seed 0, median of 5 runs on a 2-thread cloud CPU:
+
+| | prefill tokens computed | prefix hit rate | tokens/sec |
+|---|---|---|---|
+| no prefix cache | 11,729 | 0% | 3,115 |
+| **prefix cache** | **1,649** | **85.9%** | **3,586** |
+
+**7.11x fewer prefill tokens, identical outputs.** The wall-clock gain is only 1.15x here because this 0.8M-parameter model is cheap to prefill and the run is mostly decode; a bigger model with longer prompts spends more of its time in prefill, which is where the savings land. `tests/test_prefix_cache.py` checks ref counts, LRU eviction, no leaked blocks under preemption, and that cached prefill logits match a from-scratch forward pass.
+
+```bash
+python scripts/bench_prefix_cache.py --requests 64 --batch 16
+```
+
 ## how it works
 
 ```mermaid
@@ -81,6 +98,7 @@ flowchart LR
 ```
 
 - **`block_manager.py`**: KV memory is split into fixed blocks. Each sequence gets a block table, and grabs a new block only when a token crosses a block boundary. No max-length reservation means almost no fragmentation.
+- **prefix caching** (in `block_manager.py`): chained block hashes, ref-counted shared blocks, LRU eviction of unreferenced cached blocks; the model runner prefills only the uncached suffix.
 - **`scheduler.py`**: prefill-first continuous batching. Finished sequences leave every step. When decode runs out of blocks, the newest sequence gets preempted and requeued for recompute.
 - **`simulate.py`**: a model-free comparison against static batching.
 - **`model.py` / `model_runner.py`**: the GPT, and serving it through the paged KV cache (prefill writes K/V for every token, decode gathers K/V through block tables).
@@ -96,7 +114,7 @@ flowchart LR
 - [x] in-browser serving of the real model (JS port, logit parity with PyTorch)
 - [ ] serve a pretrained model (Qwen2.5-0.5B) on a GPU, tokens/sec vs vLLM
 - [ ] paged attention kernel (Triton first, then CUDA)
-- [ ] prefix caching with ref-counted shared blocks
+- [x] prefix caching with ref-counted shared blocks
 - [ ] chunked prefill to stop long prompts from stalling decode
 - [ ] CUDA graphs for decode
 
