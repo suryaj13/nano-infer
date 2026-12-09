@@ -129,7 +129,14 @@ class BlockManager:
         self._ref[b] = 1
         return b
 
-    def allocate(self, seq: Sequence) -> None:
+    def allocate(self, seq: Sequence, register_upto: int | None = None) -> None:
+        """Give `seq` a block table covering all its tokens, reusing cached prefix blocks.
+
+        With prefix caching, the full blocks inside the first `register_upto` tokens (default:
+        all of them) become findable by hash right away. Chunked prefill passes only the tokens
+        its first chunk computes and registers the rest with `register_prefix` as later chunks
+        are scheduled, so no other sequence can hit a block whose K/V hasn't been written yet.
+        """
         if seq.id in self.tables:
             raise ValueError(f"seq {seq.id} already allocated")
         hits = self._lookup(seq)
@@ -144,15 +151,24 @@ class BlockManager:
                         for _ in range(self.blocks_needed(seq.num_tokens) - len(hits))]
         self.tables[seq.id] = table
         if self.enable_prefix_caching:
-            # Register the full blocks this prefill is about to fill. Prefill for this batch
-            # runs before any later sequence reads them, so they're safe to share right away.
-            for i, h in enumerate(self.block_hashes(seq.tokens)):
-                if i >= len(hits) and h not in self._hash_to_block:
-                    self._hash_to_block[h] = table[i]
-                    self._block_hash[table[i]] = h
             self._cached_tokens[seq.id] = len(hits) * self.block_size
             self.prefix_query_tokens += seq.num_tokens
             self.prefix_hit_tokens += len(hits) * self.block_size
+            self.register_prefix(seq, seq.num_tokens if register_upto is None else register_upto)
+
+    def register_prefix(self, seq: Sequence, upto: int) -> None:
+        """Make the full blocks inside `seq`'s first `upto` tokens findable by hash.
+
+        Call this once the prefill that fills them is scheduled: prefill runs in batch order,
+        before any later sequence reads them, so they're safe to share right away.
+        """
+        if not self.enable_prefix_caching:
+            return
+        table = self.tables[seq.id]
+        for i, h in enumerate(self.block_hashes(seq.tokens[:upto])):
+            if h not in self._hash_to_block and table[i] not in self._block_hash:
+                self._hash_to_block[h] = table[i]
+                self._block_hash[table[i]] = h
 
     def append_slot(self, seq: Sequence) -> None:
         """Reserve room for one more token; grabs a block only on a block boundary."""

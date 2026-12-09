@@ -1,0 +1,51 @@
+{
+  "requests": 64,
+  "long_prompts": 19,
+  "batch": 16,
+  "budgets": [
+    64,
+    128
+  ],
+  "seed": 0,
+  "repeats": 5,
+  "threads": 2,
+  "hardware": "cloud CPU, PyTorch, no GPU",
+  "rows": [
+    {
+      "policy": "prefill-first",
+      "tok_per_s": 2766.9,
+      "seconds": 1.181,
+      "forward_passes": 371,
+      "decode_stalls": 608,
+      "itl_p50_ms": 4.24,
+      "itl_p99_ms": 11.45,
+      "itl_max_ms": 15.25,
+      "ttft_mean_ms": 361.8,
+      "ttft_p99_ms": 855.6
+    },
+    {
+      "policy": "chunked prefill, budget 64",
+      "tok_per_s": 2486.5,
+      "seconds": 1.315,
+      "forward_passes": 349,
+      "decode_stalls": 0,
+      "itl_p50_ms": 4.82,
+      "itl_p99_ms": 8.15,
+      "itl_max_ms": 10.78,
+      "ttft_mean_ms": 433.2,
+      "ttft_p99_ms": 983.5
+    },
+    {
+      "policy": "chunked prefill, budget 128",
+      "tok_per_s": 1994.3,
+      "seconds": 1.639,
+      "forward_passes": 340,
+      "decode_stalls": 0,
+      "itl_p50_ms": 5.69,
+      "itl_p99_ms": 14.64,
+      "itl_max_ms": 19.2,
+      "ttft_mean_ms": 460.7,
+      "ttft_p99_ms": 1121.2
+    }
+  ]
+}

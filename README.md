@@ -84,6 +84,24 @@ Same trained GPT, 64 requests sharing a 160-token prefix plus an 8–40 token su
 python scripts/bench_prefix_cache.py --requests 64 --batch 16
 ```
 
+## chunked prefill
+
+With prefill-first scheduling, a step that admits a new prompt does no decoding at all, so every request that is mid-stream waits for the whole prompt to run before its next token. With `enable_chunked_prefill=True` each step gets a token budget (`max_num_batched_tokens`): every running decode is scheduled first (one token each), and the leftover budget goes to prefill. A prompt that doesn't fit is split into chunks across several steps, each chunk attending over the K/V earlier chunks already wrote, and the sequence only samples once its final chunk runs. With prefix caching on, a block only becomes shareable once the chunk that fills it is scheduled. Registering every block at allocation (which is fine without chunking) would mean that preempting a half-prefilled sequence leaves never-written blocks findable in the cache. `tests/test_chunked_prefill.py` has a test for exactly that case, and it fails if registration is made eager again.
+
+Same trained GPT, 64 requests arriving at once (19 long 160–200 token prompts with short answers, the rest short prompts with long streamed answers; 4,838 prompt / 3,269 output tokens), batch 16, seed 0, median of 5 runs on a 2-thread cloud CPU:
+
+| policy | decode stalls | engine steps | tokens/sec | ITL p99 | TTFT mean |
+|---|---|---|---|---|---|
+| prefill-first | 608 | 371 | 2,767 | 11.45 ms | 362 ms |
+| **chunked prefill, budget 64** | **0** | **349** | 2,487 | 8.15 ms | 433 ms |
+| chunked prefill, budget 128 | 0 | 340 | 1,994 | 14.64 ms | 461 ms |
+
+A *decode stall* is one time a request that was mid-generation got a step with no token for it. **Chunking takes those from 608 to 0, with token-for-token identical outputs.** That column and the step counts are deterministic. The wall-clock columns are not: at 0.8M parameters a 200-token prefill takes 5.8 ms against 4.0 ms for a 16-sequence decode step (median of 30 calls, same CPU), so on a shared 2-core CPU the run-to-run noise is bigger than the effect (in an earlier run the budget-128 config beat prefill-first on throughput). I'm not claiming a latency win from this table. The real payoff comes when prefill is expensive, i.e. a big model with long prompts on a GPU. Tests check that chunked serving matches naive recomputation at budgets that split prompts mid-block, under preemption and together with prefix caching.
+
+```bash
+python scripts/bench_chunked_prefill.py --requests 64 --batch 16 --budgets 64 128
+```
+
 ## how it works
 
 ```mermaid
@@ -101,7 +119,7 @@ flowchart LR
 
 - **`block_manager.py`**: KV memory is split into fixed blocks. Each sequence gets a block table, and grabs a new block only when a token crosses a block boundary. No max-length reservation means almost no fragmentation.
 - **prefix caching** (in `block_manager.py`): chained block hashes, ref-counted shared blocks, LRU eviction of unreferenced cached blocks; the model runner prefills only the uncached suffix.
-- **`scheduler.py`**: prefill-first continuous batching. Finished sequences leave every step. When decode runs out of blocks, the newest sequence gets preempted and requeued for recompute.
+- **`scheduler.py`**: prefill-first continuous batching. Finished sequences leave every step. When decode runs out of blocks, the newest sequence gets preempted and requeued for recompute. Optional chunked prefill: decodes first, then prefill chunks under a per-step token budget.
 - **`simulate.py`**: a model-free comparison against static batching.
 - **`model.py` / `model_runner.py`**: the GPT, and serving it through the paged KV cache (prefill writes K/V for every token, decode gathers K/V through block tables).
 - **`web/`**: the [live demo](https://suryaj13.github.io/nano-infer/). `web/src/engine/` is a plain-JavaScript port of the block manager, scheduler and model runner; the React app around it has three views: the [race](https://suryaj13.github.io/nano-infer/) (both policies serving the same 32 requests in lockstep on the real model), a [playground](https://suryaj13.github.io/nano-infer/#playground) and the [500-request simulator](https://suryaj13.github.io/nano-infer/#simulator). `tests/test_web_parity.py` checks that the JS scheduler reproduces the Python numbers exactly, that the JS model matches PyTorch's logits and greedy tokens, and that the race's claims hold (same text from both policies, with or without preemption).
@@ -128,7 +146,7 @@ The built site in `docs/` is committed, so rebuild before pushing a change to `w
 - [ ] serve a pretrained model (Qwen2.5-0.5B) on a GPU, tokens/sec vs vLLM
 - [ ] paged attention kernel (Triton first, then CUDA)
 - [x] prefix caching with ref-counted shared blocks
-- [ ] chunked prefill to stop long prompts from stalling decode
+- [x] chunked prefill to stop long prompts from stalling decode
 - [ ] CUDA graphs for decode
 
 Every figure here is regenerated from real simulator runs: `pip install -e ".[viz]" && python scripts/make_figures.py`.
