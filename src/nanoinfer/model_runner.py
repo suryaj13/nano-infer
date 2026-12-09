@@ -8,6 +8,10 @@ kernel is next on the roadmap).
 Slot invariant (matches the scheduler's accounting): before every step, a sequence owns
 slots for positions 0..num_tokens-1. Prefill writes K/V for every token it is given; decode
 feeds the last token (position num_tokens-1), writes its K/V, and attends over 0..pos.
+
+With chunked prefill a step can mix decodes and prefill chunks. Here they run as separate
+calls inside one engine step (a fused engine would pack them into one varlen kernel launch);
+what matters for latency is that decodes are no longer skipped while a long prompt prefills.
 """
 
 from __future__ import annotations
@@ -53,17 +57,23 @@ class ModelRunner:
         self.gen = torch.Generator().manual_seed(seed)
 
     @torch.no_grad()
-    def prefill(self, seq: Sequence) -> torch.Tensor:
-        """Run every token of `seq` (prompt + anything generated before a preemption).
+    def prefill(self, seq: Sequence, start: int | None = None,
+                end: int | None = None) -> torch.Tensor:
+        """Run tokens start..end-1 of `seq`; returns the logits after token end-1.
 
-        With prefix caching, the first `start` tokens already have K/V in shared blocks, so
-        only tokens start..n-1 go through the model; their queries attend over the cached K/V
-        gathered through the block table plus their own (causally).
+        Positions 0..start-1 must already have K/V in the cache: shared prefix-cache blocks,
+        or earlier chunks of a chunked prefill. The new tokens' queries attend over that K/V,
+        gathered through the block table, plus their own (causally). Defaults: start = the
+        prefix-cache hit length, end = every token (prompt + anything generated before a
+        preemption).
         """
         m = self.model
-        n = seq.num_tokens
-        start = self.cache.bm.num_cached_tokens(seq)
-        ids = torch.tensor(seq.tokens[start:])
+        if start is None:
+            start = self.cache.bm.num_cached_tokens(seq)
+        n = seq.num_tokens if end is None else end
+        if not 0 <= start < n <= seq.num_tokens:
+            raise ValueError(f"bad prefill range [{start}, {n}) for {seq.num_tokens} tokens")
+        ids = torch.tensor(seq.tokens[start:n])
         x = m.wte(ids) + m.wpe(torch.arange(start, n))
         new_slots = self.cache.slots(seq, start, n)
         all_slots = self.cache.slots(seq, 0, n) if start else new_slots
@@ -118,9 +128,13 @@ class ModelRunner:
         return torch.multinomial(F.softmax(logits, -1), 1, generator=self.gen).squeeze(1).tolist()
 
     def step(self, batch: Batch) -> list[int]:
-        if batch.prefill:
-            return [self.sample(self.prefill(s))[0] for s in batch.prefill]
-        return self.sample(self.decode(batch.decode))
+        """Run one scheduler step; returns one token per sequence in `batch.seqs` (same order)."""
+        out = self.sample(self.decode(batch.decode)) if batch.decode else []
+        for seq, chunk in zip(batch.prefill, batch.chunks, strict=True):
+            logits = self.prefill(seq, chunk.start, chunk.end)
+            if chunk.final:  # a partial chunk only fills the cache; nothing to sample yet
+                out += self.sample(logits)
+        return out
 
 
 @dataclass
@@ -134,6 +148,9 @@ class ServeStats:
     outputs: dict = field(default_factory=dict, repr=False)
     prefill_tokens: int = 0  # tokens actually run through prefill
     prefix_hit_rate: float = 0.0
+    ttft: list = field(default_factory=list, repr=False)  # s from start to each first token
+    itl: list = field(default_factory=list, repr=False)  # s between a request's tokens
+    decode_stalls: int = 0  # times a request mid-generation got a step with no token for it
 
     @property
     def tok_per_s(self) -> float:
@@ -142,24 +159,44 @@ class ServeStats:
 
 def serve_continuous(model: GPT, requests: list[tuple[list[int], int]], max_num_seqs: int = 32,
                      num_blocks: int = 512, block_size: int = 16,
-                     enable_prefix_caching: bool = False, **sampling) -> ServeStats:
+                     enable_prefix_caching: bool = False, enable_chunked_prefill: bool = False,
+                     max_num_batched_tokens: int = 512, **sampling) -> ServeStats:
+    """Serve `requests` (all arriving at t=0) with continuous batching on the paged KV cache.
+
+    Records when every token comes out, so latency (time to first token, inter-token
+    latency) can be compared across policies, not just throughput.
+    """
     bm = BlockManager(num_blocks, block_size, enable_prefix_caching=enable_prefix_caching)
-    sched = Scheduler(bm, max_num_seqs=max_num_seqs, max_prefill_tokens=4096)
+    sched = Scheduler(bm, max_num_seqs=max_num_seqs, max_prefill_tokens=4096,
+                      enable_chunked_prefill=enable_chunked_prefill,
+                      max_num_batched_tokens=max_num_batched_tokens)
     runner = ModelRunner(model, PagedKVCache(model, bm), **sampling)
     seqs = []
     for prompt, n in requests:
         seq = Sequence(prompt=list(prompt), max_new_tokens=n)
         sched.add(seq)
         seqs.append(seq)
+    emitted: dict[int, list[float]] = {s.id: [] for s in seqs}
     t0, passes = time.perf_counter(), 0
+    stalls = 0
     while sched.has_work:
+        decoding = [s for s in sched.running if not sched.is_prefilling(s)]
         batch = sched.schedule()
+        if batch.empty:
+            raise RuntimeError("scheduler stalled")
+        stalls += sum(s not in batch.decode for s in decoding)
+        emitting = batch.seqs
         sched.update(batch, runner.step(batch))
+        now = time.perf_counter() - t0
+        for s in emitting:  # each emits exactly one new token per step
+            emitted[s.id].append(now)
         passes += 1
+    ttft = [emitted[s.id][0] for s in seqs]
+    itl = [b - a for s in seqs for a, b in zip(emitted[s.id], emitted[s.id][1:])]
     return ServeStats("continuous batching (paged KV)", len(requests),
                       sum(len(s.output) for s in seqs), time.perf_counter() - t0, passes,
                       sched.num_preemptions, {i: s.output for i, s in enumerate(seqs)},
-                      sched.num_prefill_tokens, bm.prefix_hit_rate)
+                      sched.num_prefill_tokens, bm.prefix_hit_rate, ttft, itl, stalls)
 
 
 def serve_static(model: GPT, requests: list[tuple[list[int], int]], batch_size: int = 32,
