@@ -10,6 +10,7 @@ dependencies = []
 
 [project.optional-dependencies]
 gpu = ["torch>=2.3"]
+triton = ["torch>=2.3", "triton>=3.0"]
 dev = ["pytest>=8", "ruff>=0.5"]
 viz = ["matplotlib>=3.8", "pillow>=10"]
 
