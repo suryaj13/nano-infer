@@ -1,9 +1,9 @@
 """Serve a real GPT through the paged KV cache, driven by the same Scheduler + BlockManager.
 
 KV memory is one tensor per layer of shape [num_blocks * block_size, n_head, head_dim]. A
-sequence's tokens live wherever its block table points, so attention has to *gather* K/V
-through the block table: that's paged attention (a PyTorch reference version; a fused
-kernel is next on the roadmap).
+sequence's tokens live wherever its block table points, so attention has to read K/V
+through the block table: that's paged attention. Decode goes through `paged_attention.py`,
+which has a PyTorch reference and a fused Triton kernel (`attn_backend="triton"`).
 
 Slot invariant (matches the scheduler's accounting): before every step, a sequence owns
 slots for positions 0..num_tokens-1. Prefill writes K/V for every token it is given; decode
@@ -24,6 +24,7 @@ import torch.nn.functional as F
 
 from .block_manager import BlockManager
 from .model import GPT
+from .paged_attention import BACKENDS, paged_attention
 from .scheduler import Batch, Scheduler
 from .sequence import Sequence
 
@@ -51,8 +52,11 @@ def _layer_qkv(blk, x):
 
 class ModelRunner:
     def __init__(self, model: GPT, cache: PagedKVCache, temperature: float = 0.0,
-                 top_k: int | None = None, seed: int = 0):
+                 top_k: int | None = None, seed: int = 0, attn_backend: str = "torch"):
+        if attn_backend not in BACKENDS:
+            raise ValueError(f"unknown attn_backend {attn_backend!r}; expected one of {BACKENDS}")
         self.model, self.cache = model, cache
+        self.attn_backend = attn_backend
         self.temperature, self.top_k = temperature, top_k
         self.gen = torch.Generator().manual_seed(seed)
 
@@ -91,27 +95,28 @@ class ModelRunner:
             x = x + blk.mlp(x)
         return m.logits(x[-1])
 
+    def block_tables(self, seqs: list[Sequence]) -> torch.Tensor:
+        """[len(seqs), max_blocks] physical block ids, zero-padded on the right."""
+        tables = [self.cache.bm.tables[s.id] for s in seqs]
+        out = torch.zeros(len(seqs), max(map(len, tables)), dtype=torch.long)
+        for i, t in enumerate(tables):
+            out[i, : len(t)] = torch.tensor(t)
+        return out
+
     @torch.no_grad()
     def decode(self, seqs: list[Sequence]) -> torch.Tensor:
-        """One token for each sequence, batched, attending over K/V gathered via block tables."""
+        """One token for each sequence, batched, attending over K/V read via block tables."""
         m = self.model
         b = len(seqs)
         pos = torch.tensor([s.num_tokens - 1 for s in seqs])
         x = m.wte(torch.tensor([s.tokens[-1] for s in seqs])) + m.wpe(pos)
         new_slots = torch.cat([self.cache.slots(s, s.num_tokens - 1, s.num_tokens) for s in seqs])
-        lens = pos + 1
-        t = int(lens.max())
-        gather = torch.zeros(b, t, dtype=torch.long)
-        for i, s in enumerate(seqs):
-            gather[i, : lens[i]] = self.cache.slots(s, 0, int(lens[i]))
-        mask = torch.arange(t)[None, :] < lens[:, None]  # [b, t]
+        tables, lens = self.block_tables(seqs), pos + 1
         for li, blk in enumerate(m.blocks):
             q, k, v = _layer_qkv(blk, x)  # [b, h, d]
             self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
-            kk = self.cache.k[li][gather].transpose(1, 2)  # [b, h, t, d]
-            vv = self.cache.v[li][gather].transpose(1, 2)
-            y = F.scaled_dot_product_attention(q[:, :, None, :], kk, vv,
-                                               attn_mask=mask[:, None, None, :])
+            y = paged_attention(q, self.cache.k[li], self.cache.v[li], tables, lens,
+                                self.cache.bm.block_size, backend=self.attn_backend)
             x = x + blk.proj(y.reshape(b, -1))
             x = x + blk.mlp(x)
         return m.logits(x)
