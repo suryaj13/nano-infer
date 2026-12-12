@@ -122,6 +122,7 @@ flowchart LR
 - **`scheduler.py`**: prefill-first continuous batching. Finished sequences leave every step. When decode runs out of blocks, the newest sequence gets preempted and requeued for recompute. Optional chunked prefill: decodes first, then prefill chunks under a per-step token budget.
 - **`simulate.py`**: a model-free comparison against static batching.
 - **`model.py` / `model_runner.py`**: the GPT, and serving it through the paged KV cache (prefill writes K/V for every token, decode gathers K/V through block tables).
+- **`paged_attention.py`**: decode attention over the paged cache, two backends behind one call. `torch` gathers each sequence's K/V into a padded tensor and runs SDPA; `triton` is a fused kernel that reads K/V block by block straight from the cache with an online softmax, so no gathered copy is ever built. Tests run the kernel on CPU with `TRITON_INTERPRET=1` (`pip install -e ".[triton]"`).
 - **`web/`**: the [live demo](https://suryaj13.github.io/nano-infer/). `web/src/engine/` is a plain-JavaScript port of the block manager, scheduler and model runner; the React app around it has three views: the [race](https://suryaj13.github.io/nano-infer/) (both policies serving the same 32 requests in lockstep on the real model), a [playground](https://suryaj13.github.io/nano-infer/#playground) and the [500-request simulator](https://suryaj13.github.io/nano-infer/#simulator). `tests/test_web_parity.py` checks that the JS scheduler reproduces the Python numbers exactly, that the JS model matches PyTorch's logits and greedy tokens, and that the race's claims hold (same text from both policies, with or without preemption).
 
 ## the demo site
@@ -145,6 +146,8 @@ The built site in `docs/` is committed, so rebuild before pushing a change to `w
 - [x] in-browser serving of the real model (JS port, logit parity with PyTorch)
 - [ ] serve a pretrained model (Qwen2.5-0.5B) on a GPU, tokens/sec vs vLLM
 - [ ] paged attention kernel (Triton first, then CUDA)
+  - done: Triton decode kernel (`paged_attention.py`, PagedAttention-v1 style: one program per sequence × head, walks the block table, online softmax), selectable with `attn_backend="triton"`; checked on CPU under Triton's interpreter against contiguous attention and end to end against naive greedy decoding
+  - left: GPU timing vs the PyTorch gather path, then a CUDA version
 - [x] prefix caching with ref-counted shared blocks
 - [x] chunked prefill to stop long prompts from stalling decode
 - [ ] CUDA graphs for decode
