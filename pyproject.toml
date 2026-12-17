@@ -12,6 +12,7 @@ dependencies = []
 gpu = ["torch>=2.3"]
 dev = ["pytest>=8", "ruff>=0.5"]
 viz = ["matplotlib>=3.8", "pillow>=10"]
+hf = ["torch>=2.3", "safetensors>=0.4"]  # load_qwen2
 
 [project.scripts]
 nanoinfer-sim = "nanoinfer.simulate:main"

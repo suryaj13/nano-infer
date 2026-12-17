@@ -1,6 +1,6 @@
 """Serve a real GPT through the paged KV cache, driven by the same Scheduler + BlockManager.
 
-KV memory is one tensor per layer of shape [num_blocks * block_size, n_head, head_dim]. A
+KV memory is one tensor per layer of shape [num_blocks * block_size, n_kv_head, head_dim]. A
 sequence's tokens live wherever its block table points, so attention has to *gather* K/V
 through the block table: that's paged attention (a PyTorch reference version; a fused
 kernel is next on the roadmap).
@@ -8,6 +8,10 @@ kernel is next on the roadmap).
 Slot invariant (matches the scheduler's accounting): before every step, a sequence owns
 slots for positions 0..num_tokens-1. Prefill writes K/V for every token it is given; decode
 feeds the last token (position num_tokens-1), writes its K/V, and attends over 0..pos.
+
+The runner works with any model that has the pieces `GPT` (model.py) and `Qwen2` (qwen2.py) share:
+`embed(ids, pos) -> (x, rope)`, blocks with `attn_inputs(x, rope) -> q, k, v`, `proj` and `mlp`,
+and `logits(x)`. K/V are cached per K/V head and expanded to the query heads only to attend.
 
 With chunked prefill a step can mix decodes and prefill chunks. Here they run as separate
 calls inside one engine step (a fused engine would pack them into one varlen kernel launch);
@@ -23,17 +27,21 @@ import torch
 import torch.nn.functional as F
 
 from .block_manager import BlockManager
-from .model import GPT
+from .model import GPT, expand_kv
+from .qwen2 import Qwen2
 from .scheduler import Batch, Scheduler
 from .sequence import Sequence
 
+Model = GPT | Qwen2
+
 
 class PagedKVCache:
-    def __init__(self, model: GPT, bm: BlockManager):
+    def __init__(self, model: Model, bm: BlockManager):
         c = model.cfg
-        shape = (bm.num_blocks * bm.block_size, c.n_head, c.head_dim)
-        self.k = [torch.zeros(shape) for _ in range(c.n_layer)]
-        self.v = [torch.zeros(shape) for _ in range(c.n_layer)]
+        shape = (bm.num_blocks * bm.block_size, c.n_kv_head, c.head_dim)
+        dtype = model.wte.weight.dtype
+        self.k = [torch.zeros(shape, dtype=dtype) for _ in range(c.n_layer)]
+        self.v = [torch.zeros(shape, dtype=dtype) for _ in range(c.n_layer)]
         self.bm = bm
 
     def slots(self, seq: Sequence, start: int, end: int) -> torch.Tensor:
@@ -41,16 +49,8 @@ class PagedKVCache:
         return torch.tensor([table[p // bs] * bs + p % bs for p in range(start, end)])
 
 
-@torch.no_grad()
-def _layer_qkv(blk, x):
-    c = blk.cfg
-    q, k, v = blk.qkv(blk.ln1(x)).split(c.n_embd, dim=-1)
-    shape = (*x.shape[:-1], c.n_head, c.head_dim)
-    return q.view(shape), k.view(shape), v.view(shape)
-
-
 class ModelRunner:
-    def __init__(self, model: GPT, cache: PagedKVCache, temperature: float = 0.0,
+    def __init__(self, model: Model, cache: PagedKVCache, temperature: float = 0.0,
                  top_k: int | None = None, seed: int = 0):
         self.model, self.cache = model, cache
         self.temperature, self.top_k = temperature, top_k
@@ -73,17 +73,17 @@ class ModelRunner:
         n = seq.num_tokens if end is None else end
         if not 0 <= start < n <= seq.num_tokens:
             raise ValueError(f"bad prefill range [{start}, {n}) for {seq.num_tokens} tokens")
-        ids = torch.tensor(seq.tokens[start:n])
-        x = m.wte(ids) + m.wpe(torch.arange(start, n))
+        x, rope = m.embed(torch.tensor(seq.tokens[start:n]), torch.arange(start, n))
         new_slots = self.cache.slots(seq, start, n)
         all_slots = self.cache.slots(seq, 0, n) if start else new_slots
         # query i sits at position start+i and may see key positions 0..start+i
         mask = (torch.arange(n)[None, :] <= torch.arange(start, n)[:, None]) if start else None
         for li, blk in enumerate(m.blocks):
-            q, k, v = _layer_qkv(blk, x)
+            q, k, v = blk.attn_inputs(x, rope)
             self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
             if start:
                 k, v = self.cache.k[li][all_slots], self.cache.v[li][all_slots]
+            k, v = expand_kv(k, m.cfg), expand_kv(v, m.cfg)
             y = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1),
                                                v.transpose(0, 1), attn_mask=mask,
                                                is_causal=mask is None)
@@ -97,7 +97,7 @@ class ModelRunner:
         m = self.model
         b = len(seqs)
         pos = torch.tensor([s.num_tokens - 1 for s in seqs])
-        x = m.wte(torch.tensor([s.tokens[-1] for s in seqs])) + m.wpe(pos)
+        x, rope = m.embed(torch.tensor([s.tokens[-1] for s in seqs]), pos)
         new_slots = torch.cat([self.cache.slots(s, s.num_tokens - 1, s.num_tokens) for s in seqs])
         lens = pos + 1
         t = int(lens.max())
@@ -106,10 +106,10 @@ class ModelRunner:
             gather[i, : lens[i]] = self.cache.slots(s, 0, int(lens[i]))
         mask = torch.arange(t)[None, :] < lens[:, None]  # [b, t]
         for li, blk in enumerate(m.blocks):
-            q, k, v = _layer_qkv(blk, x)  # [b, h, d]
+            q, k, v = blk.attn_inputs(x, rope)  # [b, h, d]
             self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
-            kk = self.cache.k[li][gather].transpose(1, 2)  # [b, h, t, d]
-            vv = self.cache.v[li][gather].transpose(1, 2)
+            kk = expand_kv(self.cache.k[li][gather], m.cfg).transpose(1, 2)  # [b, h, t, d]
+            vv = expand_kv(self.cache.v[li][gather], m.cfg).transpose(1, 2)
             y = F.scaled_dot_product_attention(q[:, :, None, :], kk, vv,
                                                attn_mask=mask[:, None, None, :])
             x = x + blk.proj(y.reshape(b, -1))
@@ -157,7 +157,7 @@ class ServeStats:
         return self.tokens / self.seconds
 
 
-def serve_continuous(model: GPT, requests: list[tuple[list[int], int]], max_num_seqs: int = 32,
+def serve_continuous(model: Model, requests: list[tuple[list[int], int]], max_num_seqs: int = 32,
                      num_blocks: int = 512, block_size: int = 16,
                      enable_prefix_caching: bool = False, enable_chunked_prefill: bool = False,
                      max_num_batched_tokens: int = 512, **sampling) -> ServeStats:
@@ -199,7 +199,7 @@ def serve_continuous(model: GPT, requests: list[tuple[list[int], int]], max_num_
                       sched.num_prefill_tokens, bm.prefix_hit_rate, ttft, itl, stalls)
 
 
-def serve_static(model: GPT, requests: list[tuple[list[int], int]], batch_size: int = 32,
+def serve_static(model: Model, requests: list[tuple[list[int], int]], batch_size: int = 32,
                  block_size: int = 16, **sampling) -> ServeStats:
     """HF-generate-style static batching: a group runs until its longest request finishes,
     and finished rows keep occupying (and computing in) the batch."""
@@ -233,7 +233,7 @@ def serve_static(model: GPT, requests: list[tuple[list[int], int]], batch_size: 
 
 
 @torch.no_grad()
-def generate_naive(model: GPT, prompt: list[int], n: int) -> list[int]:
+def generate_naive(model: Model, prompt: list[int], n: int) -> list[int]:
     """Greedy reference: recompute the whole sequence every token, no cache at all."""
     ids = list(prompt)
     for _ in range(n):
