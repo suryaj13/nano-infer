@@ -26,6 +26,17 @@ class GPTConfig:
     def head_dim(self) -> int:
         return self.n_embd // self.n_head
 
+    @property
+    def n_kv_head(self) -> int:
+        return self.n_head  # plain multi-head attention: one K/V head per query head
+
+
+def expand_kv(x: torch.Tensor, cfg) -> torch.Tensor:
+    """[..., n_kv_head, head_dim] -> [..., n_head, head_dim]: each K/V head serves a group of
+    consecutive query heads (grouped-query attention). A no-op for plain multi-head attention."""
+    groups = cfg.n_head // cfg.n_kv_head
+    return x if groups == 1 else x.repeat_interleave(groups, dim=-2)
+
 
 class Block(nn.Module):
     def __init__(self, cfg: GPTConfig):
@@ -38,14 +49,17 @@ class Block(nn.Module):
         self.out = nn.Linear(4 * cfg.n_embd, cfg.n_embd)
         self.cfg = cfg
 
+    def attn_inputs(self, x: torch.Tensor, rope=None):
+        """q, k, v as [..., tokens, n_head, head_dim]. `rope` is unused: positions are in x."""
+        shape = (*x.shape[:-1], self.cfg.n_head, self.cfg.head_dim)
+        return (z.view(shape) for z in self.qkv(self.ln1(x)).split(self.cfg.n_embd, dim=-1))
+
     def mlp(self, x: torch.Tensor) -> torch.Tensor:
         return self.out(F.gelu(self.fc(self.ln2(x)), approximate="tanh"))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, t, c = x.shape
-        h, d = self.cfg.n_head, self.cfg.head_dim
-        q, k, v = self.qkv(self.ln1(x)).split(c, dim=2)
-        q, k, v = (z.view(b, t, h, d).transpose(1, 2) for z in (q, k, v))
+        q, k, v = (z.transpose(1, 2) for z in self.attn_inputs(x))
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
         x = x + self.proj(y.transpose(1, 2).reshape(b, t, c))
         return x + self.mlp(x)
@@ -71,12 +85,16 @@ class GPT(nn.Module):
         if isinstance(m, nn.Linear) and m.bias is not None:
             nn.init.zeros_(m.bias)
 
+    def embed(self, ids: torch.Tensor, pos: torch.Tensor):
+        """Token states plus whatever `attn_inputs` needs to know about positions (nothing here)."""
+        return self.wte(ids) + self.wpe(pos), None
+
     def logits(self, x: torch.Tensor) -> torch.Tensor:
         return self.ln_f(x) @ self.wte.weight.T  # tied embeddings
 
     def forward(self, idx: torch.Tensor, targets: torch.Tensor | None = None):
         t = idx.shape[1]
-        x = self.wte(idx) + self.wpe(torch.arange(t, device=idx.device))
+        x, _ = self.embed(idx, torch.arange(t, device=idx.device))
         for blk in self.blocks:
             x = blk(x)
         logits = self.logits(x)
