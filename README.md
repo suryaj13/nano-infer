@@ -122,6 +122,7 @@ flowchart LR
 - **`scheduler.py`**: prefill-first continuous batching. Finished sequences leave every step. When decode runs out of blocks, the newest sequence gets preempted and requeued for recompute. Optional chunked prefill: decodes first, then prefill chunks under a per-step token budget.
 - **`simulate.py`**: a model-free comparison against static batching.
 - **`model.py` / `model_runner.py`**: the GPT, and serving it through the paged KV cache (prefill writes K/V for every token, decode gathers K/V through block tables).
+- **`qwen2.py`**: the Qwen2 / Qwen2.5 architecture (RoPE, grouped-query attention, RMSNorm, SwiGLU) and `load_qwen2(dir)` for a local Hugging Face checkpoint (`pip install -e ".[hf]"`). It goes through the same runner and scheduler as the GPT; the cache stores only the K/V heads and expands them to the query heads at attention time. `tests/test_qwen2.py` checks logits and served tokens against Hugging Face's own Qwen2 on small random checkpoints, including under preemption, chunked prefill and prefix caching.
 - **`web/`**: the [live demo](https://suryaj13.github.io/nano-infer/). `web/src/engine/` is a plain-JavaScript port of the block manager, scheduler and model runner; the React app around it has three views: the [race](https://suryaj13.github.io/nano-infer/) (both policies serving the same 32 requests in lockstep on the real model), a [playground](https://suryaj13.github.io/nano-infer/#playground) and the [500-request simulator](https://suryaj13.github.io/nano-infer/#simulator). `tests/test_web_parity.py` checks that the JS scheduler reproduces the Python numbers exactly, that the JS model matches PyTorch's logits and greedy tokens, and that the race's claims hold (same text from both policies, with or without preemption).
 
 ## the demo site
@@ -144,6 +145,7 @@ The built site in `docs/` is committed, so rebuild before pushing a change to `w
 - [x] real tokens/sec: continuous vs static vs one-at-a-time
 - [x] in-browser serving of the real model (JS port, logit parity with PyTorch)
 - [ ] serve a pretrained model (Qwen2.5-0.5B) on a GPU, tokens/sec vs vLLM
+  - done: Qwen2 on the paged KV cache and a safetensors loader, matching Hugging Face on randomly initialised checkpoints (CPU). Left: the real weights and tokenizer, stop tokens, device placement, and the GPU run
 - [ ] paged attention kernel (Triton first, then CUDA)
 - [x] prefix caching with ref-counted shared blocks
 - [x] chunked prefill to stop long prompts from stalling decode
