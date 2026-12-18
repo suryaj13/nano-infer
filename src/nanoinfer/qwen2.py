@@ -10,6 +10,7 @@ What differs from the GPT in `model.py`, and where it touches serving:
 
 `Qwen2.forward` is the plain full-sequence path (the correctness reference, like GPT's).
 `load_qwen2` reads a local checkpoint directory (config.json + *.safetensors); it never downloads.
+`load_stop_tokens` reads the token ids that end a generation from the same directory.
 """
 
 from __future__ import annotations
@@ -201,3 +202,18 @@ def load_qwen2(path: str | Path, dtype: torch.dtype = torch.float32) -> Qwen2:
         model = Qwen2(cfg)
     model.load_state_dict(state, assign=True)
     return model.eval()
+
+
+def load_stop_tokens(path: str | Path) -> frozenset[int]:
+    """The `eos_token_id`s of a local HF checkpoint, to pass as `stop_tokens` when serving.
+
+    generation_config.json wins over config.json because it can list several: a chat model has to
+    stop at its end-of-turn token as well as at end-of-text, and config.json usually names only
+    one of them. Empty if neither file sets one (then only the length limit ends a request).
+    """
+    for name in ("generation_config.json", "config.json"):
+        file = Path(path) / name
+        eos = json.loads(file.read_text()).get("eos_token_id") if file.exists() else None
+        if eos is not None:
+            return frozenset([eos] if isinstance(eos, int) else eos)
+    return frozenset()
