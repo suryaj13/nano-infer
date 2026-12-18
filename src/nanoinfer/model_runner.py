@@ -21,6 +21,7 @@ what matters for latency is that decodes are no longer skipped while a long prom
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 import torch
@@ -151,6 +152,7 @@ class ServeStats:
     ttft: list = field(default_factory=list, repr=False)  # s from start to each first token
     itl: list = field(default_factory=list, repr=False)  # s between a request's tokens
     decode_stalls: int = 0  # times a request mid-generation got a step with no token for it
+    finish_reasons: dict = field(default_factory=dict, repr=False)  # "stop" or "length", by request
 
     @property
     def tok_per_s(self) -> float:
@@ -160,12 +162,18 @@ class ServeStats:
 def serve_continuous(model: Model, requests: list[tuple[list[int], int]], max_num_seqs: int = 32,
                      num_blocks: int = 512, block_size: int = 16,
                      enable_prefix_caching: bool = False, enable_chunked_prefill: bool = False,
-                     max_num_batched_tokens: int = 512, **sampling) -> ServeStats:
+                     max_num_batched_tokens: int = 512, stop_tokens: Iterable[int] = (),
+                     **sampling) -> ServeStats:
     """Serve `requests` (all arriving at t=0) with continuous batching on the paged KV cache.
 
     Records when every token comes out, so latency (time to first token, inter-token
     latency) can be compared across policies, not just throughput.
+
+    Each request's length is a limit: sampling any of `stop_tokens` ends it sooner, and its batch
+    slot and KV blocks are free for the next step. The scheduler can't know this in advance, so
+    admission still checks that the full length would fit.
     """
+    stop = frozenset(stop_tokens)
     bm = BlockManager(num_blocks, block_size, enable_prefix_caching=enable_prefix_caching)
     sched = Scheduler(bm, max_num_seqs=max_num_seqs, max_prefill_tokens=4096,
                       enable_chunked_prefill=enable_chunked_prefill,
@@ -173,7 +181,7 @@ def serve_continuous(model: Model, requests: list[tuple[list[int], int]], max_nu
     runner = ModelRunner(model, PagedKVCache(model, bm), **sampling)
     seqs = []
     for prompt, n in requests:
-        seq = Sequence(prompt=list(prompt), max_new_tokens=n)
+        seq = Sequence(prompt=list(prompt), max_new_tokens=n, stop_tokens=stop)
         sched.add(seq)
         seqs.append(seq)
     emitted: dict[int, list[float]] = {s.id: [] for s in seqs}
@@ -196,20 +204,24 @@ def serve_continuous(model: Model, requests: list[tuple[list[int], int]], max_nu
     return ServeStats("continuous batching (paged KV)", len(requests),
                       sum(len(s.output) for s in seqs), time.perf_counter() - t0, passes,
                       sched.num_preemptions, {i: s.output for i, s in enumerate(seqs)},
-                      sched.num_prefill_tokens, bm.prefix_hit_rate, ttft, itl, stalls)
+                      sched.num_prefill_tokens, bm.prefix_hit_rate, ttft, itl, stalls,
+                      {i: s.finish_reason for i, s in enumerate(seqs)})
 
 
 def serve_static(model: Model, requests: list[tuple[list[int], int]], batch_size: int = 32,
-                 block_size: int = 16, **sampling) -> ServeStats:
+                 block_size: int = 16, stop_tokens: Iterable[int] = (),
+                 **sampling) -> ServeStats:
     """HF-generate-style static batching: a group runs until its longest request finishes,
     and finished rows keep occupying (and computing in) the batch."""
+    stop = frozenset(stop_tokens)
     max_tokens = max(len(p) + n for p, n in requests)
     bm = BlockManager(batch_size * -(-max_tokens // block_size) + batch_size, block_size)
     runner = ModelRunner(model, PagedKVCache(model, bm), **sampling)
-    outputs, tokens, passes = {}, 0, 0
+    outputs, reasons, tokens, passes = {}, {}, 0, 0
     t0 = time.perf_counter()
     for g in range(0, len(requests), batch_size):
-        group = [Sequence(prompt=list(p), max_new_tokens=n) for p, n in requests[g: g + batch_size]]
+        group = [Sequence(prompt=list(p), max_new_tokens=n, stop_tokens=stop)
+                 for p, n in requests[g: g + batch_size]]
         for s in group:
             bm.allocate(s)
         for s in group:
@@ -225,18 +237,21 @@ def serve_static(model: Model, requests: list[tuple[list[int], int]], batch_size
                     s.append(tok)
             passes += 1
         for j, s in enumerate(group):
-            outputs[g + j] = s.output
+            outputs[g + j], reasons[g + j] = s.output, s.finish_reason
             tokens += len(s.output)
             bm.free(s)
     return ServeStats("static batching", len(requests), tokens, time.perf_counter() - t0,
-                      passes, 0, outputs)
+                      passes, 0, outputs, finish_reasons=reasons)
 
 
 @torch.no_grad()
-def generate_naive(model: Model, prompt: list[int], n: int) -> list[int]:
+def generate_naive(model: Model, prompt: list[int], n: int,
+                   stop_tokens: Iterable[int] = ()) -> list[int]:
     """Greedy reference: recompute the whole sequence every token, no cache at all."""
-    ids = list(prompt)
+    ids, stop = list(prompt), frozenset(stop_tokens)
     for _ in range(n):
         logits, _ = model(torch.tensor([ids]))
         ids.append(int(logits[0, -1].argmax()))
+        if ids[-1] in stop:
+            break
     return ids[len(prompt):]
