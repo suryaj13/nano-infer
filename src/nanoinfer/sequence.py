@@ -17,10 +17,11 @@ class Status(Enum):
 class Sequence:
     prompt: list[int]
     max_new_tokens: int
-    eos_token: int | None = None
+    stop_tokens: frozenset[int] = frozenset()  # any of these ends the sequence; kept in `output`
     id: int = field(default_factory=lambda: next(_ids))
     output: list[int] = field(default_factory=list)
     status: Status = Status.WAITING
+    finish_reason: str | None = None  # "stop" (sampled a stop token) or "length"
 
     @property
     def num_tokens(self) -> int:
@@ -32,7 +33,12 @@ class Sequence:
 
     def append(self, token: int) -> None:
         self.output.append(token)
-        if len(self.output) >= self.max_new_tokens or token == self.eos_token:
+        # checked in this order so a stop token in the very last slot still counts as "stop"
+        if token in self.stop_tokens:
+            self.finish_reason = "stop"
+        elif len(self.output) >= self.max_new_tokens:
+            self.finish_reason = "length"
+        if self.finish_reason:
             self.status = Status.FINISHED
 
     @property
