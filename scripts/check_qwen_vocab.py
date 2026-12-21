@@ -7,12 +7,14 @@ The vocabulary ships inside an old PyPI release, so this works without access to
     pip install -e ".[hf]" transformers
     python scripts/check_qwen_vocab.py /tmp/qwen/dashscope/resources/qwen.tiktoken
 
-It encodes every text file tracked in this repo, then random strings and random token ids.
+It encodes every text file tracked in this repo, then random strings and random token ids, then
+random conversations through Qwen2.5's chat template (the copy in tests/data).
 """
 
 import argparse
 import base64
 import random
+import shutil
 import subprocess
 import tempfile
 import unicodedata
@@ -21,9 +23,11 @@ from pathlib import Path
 
 from transformers import Qwen2Tokenizer
 
+from nanoinfer.chat import ROLES, load_chat_format
 from nanoinfer.tokenizer import BYTE_TO_SYMBOL, StreamDecoder, load_tokenizer
 
 ROOT = Path(__file__).resolve().parent.parent
+TEMPLATE = ROOT / "tests" / "data" / "qwen2.5_chat_template.jinja"
 
 
 def merges_from_ranks(ranks: dict[bytes, int]) -> list[tuple[bytes, bytes]]:
@@ -48,6 +52,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("vocab", type=Path, help="path to qwen.tiktoken")
     ap.add_argument("--fuzz", type=int, default=100_000)
+    ap.add_argument("--chats", type=int, default=10_000)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
 
@@ -60,10 +65,12 @@ def main() -> None:
     hf = Qwen2Tokenizer(vocab={spell(t): r for t, r in ranks.items()},
                         merges=[(spell(a), spell(b)) for a, b in merges_from_ranks(ranks)])
     hf.add_special_tokens({"additional_special_tokens": ["<|im_start|>", "<|im_end|>"]})
-    hf = hf.backend_tokenizer
+    hf_chat, hf = hf, hf.backend_tokenizer
+    hf_chat.chat_template = TEMPLATE.read_text(encoding="utf-8")
     with tempfile.TemporaryDirectory() as tmp:
         hf.save(f"{tmp}/tokenizer.json")
-        nano = load_tokenizer(tmp)
+        shutil.copy(TEMPLATE, f"{tmp}/chat_template.jinja")
+        nano, chat = load_tokenizer(tmp), load_chat_format(tmp)
     print(f"vocabulary: {len(ranks):,} tokens")
 
     files = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True,
@@ -94,7 +101,17 @@ def main() -> None:
         bad_ids += not streamed == nano.decode(ids) == hf.decode(ids)
     print(f"random text: {args.fuzz:,} strings, {bad_text} differ")
     print(f"random ids, decoded whole and streamed: {args.fuzz:,} sequences, {bad_ids} differ")
-    raise SystemExit(bool(wrong or bad_text or bad_ids))
+
+    common.remove("<|im_end|>")  # in a message this is text here but ends the turn in HF
+    bad_chat = 0
+    for _ in range(args.chats):
+        messages = [{"role": rng.choice(ROLES), "content": "".join(
+            rng.choice(rng.choice((chars, common))) for _ in range(rng.randint(0, 20)))}
+            for _ in range(rng.randint(1, 6))]
+        ids = hf_chat.apply_chat_template(messages, add_generation_prompt=True, return_dict=False)
+        bad_chat += chat.encode(nano, messages) != ids
+    print(f"random conversations: {args.chats:,}, {bad_chat} differ")
+    raise SystemExit(bool(wrong or bad_text or bad_ids or bad_chat))
 
 
 if __name__ == "__main__":
