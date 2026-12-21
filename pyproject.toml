@@ -12,7 +12,8 @@ dependencies = []
 gpu = ["torch>=2.3"]
 dev = ["pytest>=8", "ruff>=0.5"]
 viz = ["matplotlib>=3.8", "pillow>=10"]
-hf = ["torch>=2.3", "safetensors>=0.4", "regex"]  # load_qwen2, load_tokenizer
+# load_qwen2, load_tokenizer, load_chat_format
+hf = ["torch>=2.3", "safetensors>=0.4", "regex", "jinja2>=3.1"]
 
 [project.scripts]
 nanoinfer-sim = "nanoinfer.simulate:main"
