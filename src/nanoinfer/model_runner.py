@@ -9,6 +9,11 @@ Slot invariant (matches the scheduler's accounting): before every step, a sequen
 slots for positions 0..num_tokens-1. Prefill writes K/V for every token it is given; decode
 feeds the last token (position num_tokens-1), writes its K/V, and attends over 0..pos.
 
+Everything the runner makes (the cache, slot and position indices, masks) goes on the model's
+device, so moving the model with `.to("cuda")` or loading it there (`load_qwen2(..., device=)`)
+moves the whole engine. Block tables stay host-side Python, as the scheduler owns them; their
+slot indices are copied to the device once per call.
+
 The runner works with any model that has the pieces `GPT` (model.py) and `Qwen2` (qwen2.py) share:
 `embed(ids, pos) -> (x, rope)`, blocks with `attn_inputs(x, rope) -> q, k, v`, `proj` and `mlp`,
 and `logits(x)`. K/V are cached per K/V head and expanded to the query heads only to attend.
@@ -40,22 +45,38 @@ class PagedKVCache:
     def __init__(self, model: Model, bm: BlockManager):
         c = model.cfg
         shape = (bm.num_blocks * bm.block_size, c.n_kv_head, c.head_dim)
-        dtype = model.wte.weight.dtype
-        self.k = [torch.zeros(shape, dtype=dtype) for _ in range(c.n_layer)]
-        self.v = [torch.zeros(shape, dtype=dtype) for _ in range(c.n_layer)]
+        w = model.wte.weight
+        self.device = w.device
+        self.k = [torch.zeros(shape, dtype=w.dtype, device=w.device) for _ in range(c.n_layer)]
+        self.v = [torch.zeros(shape, dtype=w.dtype, device=w.device) for _ in range(c.n_layer)]
         self.bm = bm
 
     def slots(self, seq: Sequence, start: int, end: int) -> torch.Tensor:
+        return torch.tensor(self.slot_list(seq, start, end), device=self.device)
+
+    def slot_list(self, seq: Sequence, start: int, end: int) -> list[int]:
+        """Cache rows of positions start..end-1, as host-side ints."""
         table, bs = self.bm.tables[seq.id], self.bm.block_size
-        return torch.tensor([table[p // bs] * bs + p % bs for p in range(start, end)])
+        return [table[p // bs] * bs + p % bs for p in range(start, end)]
 
 
 class ModelRunner:
     def __init__(self, model: Model, cache: PagedKVCache, temperature: float = 0.0,
                  top_k: int | None = None, seed: int = 0):
+        if cache.device != model.wte.weight.device:
+            raise ValueError(f"KV cache is on {cache.device} but the model is on "
+                             f"{model.wte.weight.device}")
         self.model, self.cache = model, cache
+        self.device = cache.device
         self.temperature, self.top_k = temperature, top_k
-        self.gen = torch.Generator().manual_seed(seed)
+        self.seed, self._gen = seed, None
+
+    @property
+    def gen(self) -> torch.Generator:
+        """Sampling RNG, made on first use: multinomial needs one on the logits' device."""
+        if self._gen is None:
+            self._gen = torch.Generator(device=self.device).manual_seed(self.seed)
+        return self._gen
 
     @torch.no_grad()
     def prefill(self, seq: Sequence, start: int | None = None,
@@ -74,11 +95,13 @@ class ModelRunner:
         n = seq.num_tokens if end is None else end
         if not 0 <= start < n <= seq.num_tokens:
             raise ValueError(f"bad prefill range [{start}, {n}) for {seq.num_tokens} tokens")
-        x, rope = m.embed(torch.tensor(seq.tokens[start:n]), torch.arange(start, n))
+        dev = self.device
+        pos = torch.arange(start, n, device=dev)
+        x, rope = m.embed(torch.tensor(seq.tokens[start:n], device=dev), pos)
         new_slots = self.cache.slots(seq, start, n)
         all_slots = self.cache.slots(seq, 0, n) if start else new_slots
         # query i sits at position start+i and may see key positions 0..start+i
-        mask = (torch.arange(n)[None, :] <= torch.arange(start, n)[:, None]) if start else None
+        mask = (torch.arange(n, device=dev)[None, :] <= pos[:, None]) if start else None
         for li, blk in enumerate(m.blocks):
             q, k, v = blk.attn_inputs(x, rope)
             self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
@@ -96,16 +119,19 @@ class ModelRunner:
     def decode(self, seqs: list[Sequence]) -> torch.Tensor:
         """One token for each sequence, batched, attending over K/V gathered via block tables."""
         m = self.model
-        b = len(seqs)
-        pos = torch.tensor([s.num_tokens - 1 for s in seqs])
-        x, rope = m.embed(torch.tensor([s.tokens[-1] for s in seqs]), pos)
-        new_slots = torch.cat([self.cache.slots(s, s.num_tokens - 1, s.num_tokens) for s in seqs])
-        lens = pos + 1
-        t = int(lens.max())
-        gather = torch.zeros(b, t, dtype=torch.long)
-        for i, s in enumerate(seqs):
-            gather[i, : lens[i]] = self.cache.slots(s, 0, int(lens[i]))
-        mask = torch.arange(t)[None, :] < lens[:, None]  # [b, t]
+        dev, b = self.device, len(seqs)
+        # lengths and gather indices are built host-side: reading them back from the device
+        # would stall on every step
+        lens = [s.num_tokens for s in seqs]
+        t = max(lens)
+        pos = torch.tensor([n - 1 for n in lens], device=dev)
+        x, rope = m.embed(torch.tensor([s.tokens[-1] for s in seqs], device=dev), pos)
+        new_slots = torch.tensor([self.cache.slot_list(s, n - 1, n)[0]
+                                  for s, n in zip(seqs, lens, strict=True)], device=dev)
+        rows = [self.cache.slot_list(s, 0, n) + [0] * (t - n) for s, n in zip(seqs, lens,
+                                                                             strict=True)]
+        gather = torch.tensor(rows, device=dev)
+        mask = torch.arange(t, device=dev)[None, :] < (pos + 1)[:, None]  # [b, t]
         for li, blk in enumerate(m.blocks):
             q, k, v = blk.attn_inputs(x, rope)  # [b, h, d]
             self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
@@ -249,8 +275,9 @@ def generate_naive(model: Model, prompt: list[int], n: int,
                    stop_tokens: Iterable[int] = ()) -> list[int]:
     """Greedy reference: recompute the whole sequence every token, no cache at all."""
     ids, stop = list(prompt), frozenset(stop_tokens)
+    dev = model.wte.weight.device
     for _ in range(n):
-        logits, _ = model(torch.tensor([ids]))
+        logits, _ = model(torch.tensor([ids], device=dev))
         ids.append(int(logits[0, -1].argmax()))
         if ids[-1] in stop:
             break

@@ -171,3 +171,52 @@ def test_incomplete_or_unknown_weights_are_refused(tmp_path):
               tmp_path / "model.safetensors")
     with pytest.raises(ValueError, match="q_norm"):
         load_qwen2(tmp_path)
+
+
+@pytest.mark.parametrize("key", ["dtype", "torch_dtype"])
+def test_auto_dtype_reads_the_checkpoint(tmp_path, key):
+    # transformers 5 writes `dtype`; the published Qwen2.5 configs say `torch_dtype: bfloat16`
+    make_checkpoint(tmp_path)
+    edit_config(tmp_path, **({"dtype": None, "torch_dtype": None} | {key: "bfloat16"}))
+    nano = load_qwen2(tmp_path, dtype="auto")
+    assert {p.dtype for p in nano.parameters()} == {torch.bfloat16}
+    edit_config(tmp_path, dtype=None, torch_dtype=None)
+    assert load_qwen2(tmp_path, dtype="auto").wte.weight.dtype == torch.float32  # HF's default
+
+
+@pytest.mark.parametrize("dtype, message", [
+    ("auto", "checkpoint dtype 'int8'"), ("bf16", "'auto'"), (torch.int8, "floating"),
+])
+def test_bad_dtypes_are_refused(tmp_path, dtype, message):
+    make_checkpoint(tmp_path)
+    edit_config(tmp_path, dtype="int8", torch_dtype=None)
+    with pytest.raises(ValueError, match=message):
+        load_qwen2(tmp_path, dtype=dtype)
+
+
+def test_bf16_is_as_close_to_fp32_as_hf_bf16_is(tmp_path):
+    """bf16 can't match fp32 exactly, so the bar is HF's own bf16 error against its fp32."""
+    hf = make_checkpoint(tmp_path)
+    nano = load_qwen2(tmp_path, dtype=torch.bfloat16)
+    ids = torch.randint(0, VOCAB, (2, 70), generator=torch.Generator().manual_seed(1))
+    with torch.no_grad():
+        ref = hf(ids).logits
+        hf_err = (hf.to(torch.bfloat16)(ids).logits.float() - ref).abs().mean()
+        nano_err = (nano(ids)[0].float() - ref).abs().mean()
+    assert nano_err <= 1.25 * hf_err
+
+
+def test_load_onto_meta_is_refused(tmp_path):
+    make_checkpoint(tmp_path)
+    with pytest.raises(ValueError, match="real device"):
+        load_qwen2(tmp_path, device="meta")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_cuda_serving_matches_cpu(tmp_path):
+    make_checkpoint(tmp_path)
+    cpu, gpu = load_qwen2(tmp_path), load_qwen2(tmp_path, device="cuda")
+    assert gpu.wte.weight.is_cuda
+    reqs = _requests(6, shared=10)
+    kw = {"num_blocks": 64, "block_size": 8, "enable_prefix_caching": True}
+    assert serve_continuous(gpu, reqs, **kw).outputs == serve_continuous(cpu, reqs, **kw).outputs
