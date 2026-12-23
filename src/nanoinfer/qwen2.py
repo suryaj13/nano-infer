@@ -9,7 +9,8 @@ What differs from the GPT in `model.py`, and where it touches serving:
 - RMSNorm, a SwiGLU MLP, biases on q/k/v only
 
 `Qwen2.forward` is the plain full-sequence path (the correctness reference, like GPT's).
-`load_qwen2` reads a local checkpoint directory (config.json + *.safetensors); it never downloads.
+`load_qwen2` reads a local checkpoint directory (config.json + *.safetensors) onto a chosen device
+and dtype; it never downloads.
 `load_stop_tokens` reads the token ids that end a generation from the same directory.
 """
 
@@ -178,8 +179,28 @@ def hf_to_nano(name: str) -> str:
     raise ValueError(f"unexpected tensor {name!r} in checkpoint")
 
 
-def load_qwen2(path: str | Path, dtype: torch.dtype = torch.float32) -> Qwen2:
+_DTYPES = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
+
+
+def checkpoint_dtype(cfg: dict) -> torch.dtype:
+    """The dtype a checkpoint was saved in, from config.json (Qwen2.5 ships bfloat16).
+
+    transformers 5 writes it as `dtype`, older versions as `torch_dtype`; HF falls back to
+    float32 when neither is set, and so does this.
+    """
+    name = cfg.get("dtype", cfg.get("torch_dtype")) or "float32"
+    if name not in _DTYPES:
+        raise ValueError(f"unsupported checkpoint dtype {name!r}; expected one of {list(_DTYPES)}")
+    return _DTYPES[name]
+
+
+def load_qwen2(path: str | Path, dtype: torch.dtype | str = torch.float32,
+               device: torch.device | str = "cpu") -> Qwen2:
     """Load a local HF Qwen2 checkpoint directory, single-file or sharded.
+
+    `dtype="auto"` keeps the checkpoint's own dtype instead of upcasting to float32. Tensors are
+    read straight onto `device`, so a GPU load never holds a second full copy in host memory,
+    and the serving engine follows the model there (see model_runner).
 
     Every parameter must be present with the right shape: a missing, extra or misshapen tensor
     raises rather than leaving part of the model at its random initialisation.
@@ -187,7 +208,16 @@ def load_qwen2(path: str | Path, dtype: torch.dtype = torch.float32) -> Qwen2:
     from safetensors.torch import load_file  # optional dep: pip install -e ".[hf]"
 
     path = Path(path)
-    cfg = Qwen2Config.from_hf(json.loads((path / "config.json").read_text()))
+    raw = json.loads((path / "config.json").read_text())
+    cfg = Qwen2Config.from_hf(raw)
+    if dtype == "auto":
+        dtype = checkpoint_dtype(raw)
+    elif isinstance(dtype, str) or not dtype.is_floating_point:
+        raise ValueError(f"dtype must be a floating torch.dtype or 'auto', got {dtype!r}")
+    device = torch.device(device)
+    if device.type == "meta":
+        raise ValueError("load to a real device; build Qwen2(cfg) under torch.device('meta') "
+                         "for a weightless model")
     index = path / "model.safetensors.index.json"
     if index.exists():
         files = sorted(set(json.loads(index.read_text())["weight_map"].values()))
@@ -195,7 +225,8 @@ def load_qwen2(path: str | Path, dtype: torch.dtype = torch.float32) -> Qwen2:
         files = ["model.safetensors"]
     state = {}
     for f in files:
-        state |= {hf_to_nano(k): t.to(dtype) for k, t in load_file(path / f).items()}
+        state |= {hf_to_nano(k): t.to(dtype)
+                  for k, t in load_file(path / f, device=str(device)).items()}
     if cfg.tie_embeddings:
         state.pop("lm_head.weight", None)  # some exports write the tied copy out as well
     with torch.device("meta"):  # no point allocating and initialising weights we replace
