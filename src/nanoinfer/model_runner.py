@@ -21,6 +21,9 @@ and `logits(x)`. K/V are cached per K/V head and expanded to the query heads onl
 With chunked prefill a step can mix decodes and prefill chunks. Here they run as separate
 calls inside one engine step (a fused engine would pack them into one varlen kernel launch);
 what matters for latency is that decodes are no longer skipped while a long prompt prefills.
+
+Decode can also run through fixed-shape buffers (`DecodeGraphs`, cuda_graph.py) so a GPU can
+capture it as a CUDA graph; batches it can't hold fall back to the eager `decode` here.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ import torch
 import torch.nn.functional as F
 
 from .block_manager import BlockManager
+from .cuda_graph import DecodeGraphs, default_batch_sizes
 from .model import GPT, expand_kv
 from .qwen2 import Qwen2
 from .scheduler import Batch, Scheduler
@@ -42,9 +46,17 @@ Model = GPT | Qwen2
 
 
 class PagedKVCache:
-    def __init__(self, model: Model, bm: BlockManager):
+    """K/V for every block, one tensor per layer.
+
+    `pad_slot=True` adds one row past the last block that no sequence ever owns: fixed-shape
+    decode (`DecodeGraphs`) points its padding rows there, for writes and for masked reads.
+    """
+
+    def __init__(self, model: Model, bm: BlockManager, pad_slot: bool = False):
         c = model.cfg
-        shape = (bm.num_blocks * bm.block_size, c.n_kv_head, c.head_dim)
+        rows = bm.num_blocks * bm.block_size
+        self.pad_slot = rows if pad_slot else None
+        shape = (rows + int(pad_slot), c.n_kv_head, c.head_dim)
         w = model.wte.weight
         self.device = w.device
         self.k = [torch.zeros(shape, dtype=w.dtype, device=w.device) for _ in range(c.n_layer)]
@@ -62,11 +74,16 @@ class PagedKVCache:
 
 class ModelRunner:
     def __init__(self, model: Model, cache: PagedKVCache, temperature: float = 0.0,
-                 top_k: int | None = None, seed: int = 0):
+                 top_k: int | None = None, seed: int = 0,
+                 decode_graphs: DecodeGraphs | None = None):
         if cache.device != model.wte.weight.device:
             raise ValueError(f"KV cache is on {cache.device} but the model is on "
                              f"{model.wte.weight.device}")
+        if decode_graphs is not None and (decode_graphs.cache is not cache
+                                          or decode_graphs.model is not model):
+            raise ValueError("decode_graphs must be built on this runner's model and cache")
         self.model, self.cache = model, cache
+        self.graphs, self.num_eager_decodes = decode_graphs, 0
         self.device = cache.device
         self.temperature, self.top_k = temperature, top_k
         self.seed, self._gen = seed, None
@@ -154,9 +171,16 @@ class ModelRunner:
             logits = logits.masked_fill(logits < kth, float("-inf"))
         return torch.multinomial(F.softmax(logits, -1), 1, generator=self.gen).squeeze(1).tolist()
 
+    def decode_step(self, seqs: list[Sequence]) -> torch.Tensor:
+        """Decode through the fixed-shape graphs when the batch fits a bucket, else eagerly."""
+        if self.graphs is not None and self.graphs.can_run(seqs):
+            return self.graphs.run(seqs)
+        self.num_eager_decodes += 1
+        return self.decode(seqs)
+
     def step(self, batch: Batch) -> list[int]:
         """Run one scheduler step; returns one token per sequence in `batch.seqs` (same order)."""
-        out = self.sample(self.decode(batch.decode)) if batch.decode else []
+        out = self.sample(self.decode_step(batch.decode)) if batch.decode else []
         for seq, chunk in zip(batch.prefill, batch.chunks, strict=True):
             logits = self.prefill(seq, chunk.start, chunk.end)
             if chunk.final:  # a partial chunk only fills the cache; nothing to sample yet
@@ -179,6 +203,8 @@ class ServeStats:
     itl: list = field(default_factory=list, repr=False)  # s between a request's tokens
     decode_stalls: int = 0  # times a request mid-generation got a step with no token for it
     finish_reasons: dict = field(default_factory=dict, repr=False)  # "stop" or "length", by request
+    graph_decode_steps: int = 0  # decode steps run through a fixed-shape bucket (cuda_graphs=True)
+    eager_decode_steps: int = 0  # decode steps run through the eager path
 
     @property
     def tok_per_s(self) -> float:
@@ -189,6 +215,7 @@ def serve_continuous(model: Model, requests: list[tuple[list[int], int]], max_nu
                      num_blocks: int = 512, block_size: int = 16,
                      enable_prefix_caching: bool = False, enable_chunked_prefill: bool = False,
                      max_num_batched_tokens: int = 512, stop_tokens: Iterable[int] = (),
+                     cuda_graphs: bool = False, max_model_len: int | None = None,
                      **sampling) -> ServeStats:
     """Serve `requests` (all arriving at t=0) with continuous batching on the paged KV cache.
 
@@ -198,13 +225,22 @@ def serve_continuous(model: Model, requests: list[tuple[list[int], int]], max_nu
     Each request's length is a limit: sampling any of `stop_tokens` ends it sooner, and its batch
     slot and KV blocks are free for the next step. The scheduler can't know this in advance, so
     admission still checks that the full length would fit.
+
+    `cuda_graphs=True` decodes through `DecodeGraphs` with vLLM's batch buckets up to
+    `max_num_seqs` and a context width of `max_model_len` (default: the longest request). On a GPU
+    each bucket is captured as a CUDA graph; elsewhere the same fixed-shape path runs eagerly.
     """
     stop = frozenset(stop_tokens)
     bm = BlockManager(num_blocks, block_size, enable_prefix_caching=enable_prefix_caching)
     sched = Scheduler(bm, max_num_seqs=max_num_seqs, max_prefill_tokens=4096,
                       enable_chunked_prefill=enable_chunked_prefill,
                       max_num_batched_tokens=max_num_batched_tokens)
-    runner = ModelRunner(model, PagedKVCache(model, bm), **sampling)
+    cache = PagedKVCache(model, bm, pad_slot=cuda_graphs)
+    graphs = None
+    if cuda_graphs:
+        graphs = DecodeGraphs(model, cache, max_model_len or max(len(p) + n for p, n in requests),
+                              default_batch_sizes(max_num_seqs))
+    runner = ModelRunner(model, cache, decode_graphs=graphs, **sampling)
     seqs = []
     for prompt, n in requests:
         seq = Sequence(prompt=list(prompt), max_new_tokens=n, stop_tokens=stop)
@@ -231,7 +267,8 @@ def serve_continuous(model: Model, requests: list[tuple[list[int], int]], max_nu
                       sum(len(s.output) for s in seqs), time.perf_counter() - t0, passes,
                       sched.num_preemptions, {i: s.output for i, s in enumerate(seqs)},
                       sched.num_prefill_tokens, bm.prefix_hit_rate, ttft, itl, stalls,
-                      {i: s.finish_reason for i, s in enumerate(seqs)})
+                      {i: s.finish_reason for i, s in enumerate(seqs)},
+                      graphs.num_steps if graphs else 0, runner.num_eager_decodes)
 
 
 def serve_static(model: Model, requests: list[tuple[list[int], int]], batch_size: int = 32,

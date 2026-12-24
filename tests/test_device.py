@@ -64,3 +64,19 @@ def test_seeded_sampling_is_reproducible():
 
     assert run(3) == run(3)
     assert run(3) != run(4)
+
+
+@pytest.mark.parametrize("kind", ["qwen2", "gpt"])
+def test_fixed_shape_decode_stays_on_the_model_device(kind):
+    from nanoinfer.cuda_graph import DecodeGraphs
+
+    model = make(kind, "meta")
+    bm = BlockManager(16, 4)
+    graphs = DecodeGraphs(model, PagedKVCache(model, bm, pad_slot=True), 20, (1, 4))
+    seqs = [Sequence(prompt=[1, 2, 3], max_new_tokens=4), Sequence(prompt=[4] * 9,
+                                                                   max_new_tokens=4)]
+    for s in seqs:
+        bm.allocate(s)
+    logits = graphs.run(seqs)  # 2 rows padded into the size-4 bucket
+    assert logits.device.type == "meta" and logits.shape == (2, VOCAB)
+    assert all(t.device.type == "meta" for t in graphs.bufs[4].values())
