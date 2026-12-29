@@ -15,7 +15,10 @@ from nanoinfer.tokenizer import StreamDecoder, load_tokenizer
 
 QWEN2_PATTERN = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}"
                  r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
-README = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
+# A frozen copy of an old README, not the live one: the tokenizer trained on it feeds the chat
+# serving test, whose tiny random model can flip a near-tied argmax when the vocabulary shifts,
+# so editing the README must not change these fixtures.
+README = (Path(__file__).parent / "data" / "tokenizer_corpus.md").read_text(encoding="utf-8")
 OTHER = "Größe, déjà vu, naïve. 分词器把文本切成片段。分词器很快。 Привет, мир! 👩‍🚀👩‍🚀 🇯🇵\n" * 5
 IM_END = "<|im_end|>"
 
