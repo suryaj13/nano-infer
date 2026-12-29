@@ -1,0 +1,163 @@
+![nano-infer](assets/banner.png)
+
+![ci](https://github.com/suryaj13/nano-infer/actions/workflows/ci.yml/badge.svg)
+![python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)
+![license](https://img.shields.io/badge/license-MIT-3fb950)
+
+### ▶ [try it live: static vs continuous batching, raced on a real transformer in your browser](https://suryaj13.github.io/nano-infer/)
+
+[![the race: both policies serving the same 32 requests, one forward pass per tick each](assets/race.png)](https://suryaj13.github.io/nano-infer/)
+
+**A small LLM inference engine, built from scratch to understand vLLM from the inside.** It has a paged KV cache, a continuous-batching scheduler with preemption, and a PyTorch model runner serving a GPT I trained myself. Custom CUDA kernels are next.
+
+## real model, real tokens/sec
+
+I trained a 0.8M-parameter GPT on TinyShakespeare (`scripts/train_tiny.py`, val loss 1.55) and served it through the engine. The paged KV cache lives in one tensor per layer, and attention gathers K/V through each sequence's block table. Here are the same 64 requests (4,219 output tokens) through three policies:
+
+![real serving](assets/serving.png)
+
+| policy | tokens/sec | forward passes |
+|---|---|---|
+| one request at a time | 1,262 | 4,219 |
+| static batching (HF `generate` style) | 1,792 | 713 |
+| **continuous batching on the paged KV cache** | **4,023** | **381** |
+
+**2.25x the throughput of static batching, 3.19x one-at-a-time, and all three produce token-for-token identical outputs.** That's median of 5 runs on a 2-core cloud CPU, no GPU. `tests/test_model_runner.py` checks that paged decoding matches naive full recomputation exactly, including runs where the cache is so small it preempts and recomputes.
+
+```bash
+pip install -e ".[gpu,dev]"
+python scripts/bench_serving.py --requests 64 --batch 16
+```
+
+**A real model caught a bug the simulator couldn't.** The first time the runner wrote K/V through the block tables, it crashed. The `BlockManager` had an off-by-one: the token sampled right after prefill never got a slot reserved. A model-free simulation only counts slots, so it never noticed, but a real model writes into them. The fix ([`block_manager.py`](src/nanoinfer/block_manager.py)) left the 2.69x headline unchanged and moved the memory-pressure run from 200 to 212 preemptions.
+
+## scheduler simulation (500 requests)
+
+Simulated workload: 500 requests, prompts 16–512 tokens, long-tailed outputs (mean ~120 tokens), batch size 32.
+
+| policy | forward passes | tokens / pass | avg batch fill | preemptions |
+|---|---|---|---|---|
+| static batching | 7765 | 7.69 | 23.9% | 0 |
+| **continuous batching** | **2891** | **20.65** | **75.1%** | 0 |
+| continuous, KV cache squeezed to 400 blocks | 4482 | 13.32 | 44.9% | 212 |
+
+![forward passes](assets/forward_passes.png)
+
+**2.69x fewer forward passes** with continuous batching. Under memory pressure it degrades gracefully: it preempts and recomputes instead of crashing, and still comes out 1.73x ahead.
+
+```bash
+python -m nanoinfer.simulate --requests 500 --num-blocks 400
+```
+
+### why: static batching wastes the batch
+
+Static batching holds a whole group until its *longest* request finishes, so the batch drains to 1–2 sequences while everyone waits. Continuous batching refills a slot the moment a request finishes, so it stays near full.
+
+![batch fill](assets/batch_fill.png)
+
+### the paged KV cache, live
+
+Every square is a 16-token KV block, and each color is one sequence. Blocks get handed out as sequences grow and returned the moment one finishes, so there's no per-request max-length reservation. This is the real `BlockManager` state on every pass of the 400-block run.
+
+<p align="center"><img src="assets/kv_cache.gif" width="420" alt="paged KV cache animation"></p>
+
+### under memory pressure
+
+Squeeze the cache to 400 blocks and it averages ~97% block utilization until the queue drains. When decode can't get a block, the scheduler preempts the newest sequence and recomputes it later, so it never crashes.
+
+![kv pressure](assets/kv_pressure.png)
+
+## prefix caching
+
+Chat traffic repeats itself: every request starts with the same system prompt. With `enable_prefix_caching=True`, every full KV block is keyed by a chained hash of (previous block's hash, this block's tokens), so a hash names the whole prefix. A new request whose leading blocks hash to cached ones points its block table at those physical blocks (ref-counted) and prefill only runs the uncached suffix, attending over the cached K/V through the block table. Blocks whose ref count hits zero keep their K/V and stay findable until memory runs out, then the least recently freed one is evicted. Shared blocks are always full, and decode only writes into a sequence's private last block, so no copy-on-write is needed.
+
+Same trained GPT, 64 requests sharing a 160-token prefix plus an 8–40 token suffix (11,729 prompt tokens, 1,711 output tokens), continuous batching at batch 16, seed 0, median of 5 runs on a 2-thread cloud CPU:
+
+| | prefill tokens computed | prefix hit rate | tokens/sec |
+|---|---|---|---|
+| no prefix cache | 11,729 | 0% | 3,115 |
+| **prefix cache** | **1,649** | **85.9%** | **3,586** |
+
+**7.11x fewer prefill tokens, identical outputs.** The wall-clock gain is only 1.15x here because this 0.8M-parameter model is cheap to prefill and the run is mostly decode; a bigger model with longer prompts spends more of its time in prefill, which is where the savings land. `tests/test_prefix_cache.py` checks ref counts, LRU eviction, no leaked blocks under preemption, and that cached prefill logits match a from-scratch forward pass.
+
+```bash
+python scripts/bench_prefix_cache.py --requests 64 --batch 16
+```
+
+## chunked prefill
+
+With prefill-first scheduling, a step that admits a new prompt does no decoding at all, so every request that is mid-stream waits for the whole prompt to run before its next token. With `enable_chunked_prefill=True` each step gets a token budget (`max_num_batched_tokens`): every running decode is scheduled first (one token each), and the leftover budget goes to prefill. A prompt that doesn't fit is split into chunks across several steps, each chunk attending over the K/V earlier chunks already wrote, and the sequence only samples once its final chunk runs. With prefix caching on, a block only becomes shareable once the chunk that fills it is scheduled. Registering every block at allocation (which is fine without chunking) would mean that preempting a half-prefilled sequence leaves never-written blocks findable in the cache. `tests/test_chunked_prefill.py` has a test for exactly that case, and it fails if registration is made eager again.
+
+Same trained GPT, 64 requests arriving at once (19 long 160–200 token prompts with short answers, the rest short prompts with long streamed answers; 4,838 prompt / 3,269 output tokens), batch 16, seed 0, median of 5 runs on a 2-thread cloud CPU:
+
+| policy | decode stalls | engine steps | tokens/sec | ITL p99 | TTFT mean |
+|---|---|---|---|---|---|
+| prefill-first | 608 | 371 | 2,767 | 11.45 ms | 362 ms |
+| **chunked prefill, budget 64** | **0** | **349** | 2,487 | 8.15 ms | 433 ms |
+| chunked prefill, budget 128 | 0 | 340 | 1,994 | 14.64 ms | 461 ms |
+
+A *decode stall* is one time a request that was mid-generation got a step with no token for it. **Chunking takes those from 608 to 0, with token-for-token identical outputs.** That column and the step counts are deterministic. The wall-clock columns are not: at 0.8M parameters a 200-token prefill takes 5.8 ms against 4.0 ms for a 16-sequence decode step (median of 30 calls, same CPU), so on a shared 2-core CPU the run-to-run noise is bigger than the effect (in an earlier run the budget-128 config beat prefill-first on throughput). I'm not claiming a latency win from this table. The real payoff comes when prefill is expensive, i.e. a big model with long prompts on a GPU. Tests check that chunked serving matches naive recomputation at budgets that split prompts mid-block, under preemption and together with prefix caching.
+
+```bash
+python scripts/bench_chunked_prefill.py --requests 64 --batch 16 --budgets 64 128
+```
+
+## how it works
+
+```mermaid
+flowchart LR
+    R[incoming requests] --> W[(waiting queue)]
+    W -->|admit if blocks free| S{Scheduler}
+    S -->|prefill batch| M[model runner]
+    S -->|decode batch| M
+    M -->|next tokens| U[Scheduler.update]
+    U -->|finished: free blocks| B[(BlockManager<br/>block tables)]
+    U -->|still running| S
+    S -->|out of blocks: preempt newest| W
+    B <-->|allocate / append_slot| S
+```
+
+- **`block_manager.py`**: KV memory is split into fixed blocks. Each sequence gets a block table, and grabs a new block only when a token crosses a block boundary. No max-length reservation means almost no fragmentation.
+- **prefix caching** (in `block_manager.py`): chained block hashes, ref-counted shared blocks, LRU eviction of unreferenced cached blocks; the model runner prefills only the uncached suffix.
+- **`scheduler.py`**: prefill-first continuous batching. Finished sequences leave every step. When decode runs out of blocks, the newest sequence gets preempted and requeued for recompute. Optional chunked prefill: decodes first, then prefill chunks under a per-step token budget.
+- **`simulate.py`**: a model-free comparison against static batching.
+- **`model.py` / `model_runner.py`**: the GPT, and serving it through the paged KV cache (prefill writes K/V for every token, decode gathers K/V through block tables).
+- **`qwen2.py`**: the Qwen2 / Qwen2.5 architecture (RoPE, grouped-query attention, RMSNorm, SwiGLU) and `load_qwen2(dir, dtype=, device=)` for a local Hugging Face checkpoint (`pip install -e ".[hf]"`). It goes through the same runner and scheduler as the GPT; the cache stores only the K/V heads and expands them to the query heads at attention time. `tests/test_qwen2.py` checks logits and served tokens against Hugging Face's own Qwen2 on small random checkpoints, including under preemption, chunked prefill and prefix caching.
+- **`cuda_graph.py`**: decode laid out so a GPU can capture it as a CUDA graph (`serve_continuous(..., cuda_graphs=True)`). A graph replays fixed shapes at fixed addresses, so batches are padded up to vLLM's bucket sizes (1, 2, 4, 8, 16, 24, ...). Padding rows write to a reserved cache slot no sequence owns. Every row gathers a fixed `max_model_len` of K/V, with masking past its length, and inputs are copied into per-bucket static buffers. A batch that doesn't fit a bucket falls back to eager decode. On CPU the same fixed-shape path runs without capture: `tests/test_cuda_graph.py` checks it against eager decode (GPT and Qwen2 with GQA, exact and padded buckets), checks that padding never touches a real sequence's cache rows, and checks that serving through it matches naive recompute under preemption and chunked prefill. The capture/replay test is written but skipped without a GPU.
+- **stop tokens**: `serve_continuous(..., stop_tokens=load_stop_tokens(dir))` ends a request as soon as it samples one, so its batch slot and KV blocks go to the next request. A request's length is then only an upper limit, and `finish_reasons` says which of the two ended it. The stop token stays in the output, as in Hugging Face `generate`.
+- **`tokenizer.py`**: the byte-level BPE tokenizer Qwen2.5 uses, from scratch. `load_tokenizer(dir)` reads a checkpoint's `tokenizer.json`; `encode(text, allow_special=False)` keeps a user who types `<|im_end|>` from ending their own turn; `StreamDecoder` turns tokens into text as they arrive, holding back a character until its last byte is in. `tests/test_tokenizer.py` checks ids and text against Hugging Face's `tokenizers` on a small vocabulary trained in the test, and `scripts/check_qwen_vocab.py` does the same on Qwen's real 151,643-token vocabulary.
+- **`chat.py`**: a list of chat messages into prompt tokens, in Qwen2.5's ChatML layout. Control tokens are placed by id and message text is always encoded as text, so a user who types `<|im_end|>` can't end their own turn and open a system one; rendering the template to one string and tokenizing that, the usual way, lets them. `load_chat_format(dir)` takes the default system message from the checkpoint's own Jinja template and refuses a template that lays out a few probe conversations differently. Tool calls aren't supported yet and raise. `tests/test_chat.py` checks ids against Hugging Face's `apply_chat_template` on the template published with Qwen2.5-7B-Instruct.
+- **`web/`**: the [live demo](https://suryaj13.github.io/nano-infer/). `web/src/engine/` is a plain-JavaScript port of the block manager, scheduler and model runner; the React app around it has three views: the [race](https://suryaj13.github.io/nano-infer/) (both policies serving the same 32 requests in lockstep on the real model), a [playground](https://suryaj13.github.io/nano-infer/#playground) and the [500-request simulator](https://suryaj13.github.io/nano-infer/#simulator). `tests/test_web_parity.py` checks that the JS scheduler reproduces the Python numbers exactly, that the JS model matches PyTorch's logits and greedy tokens, and that the race's claims hold (same text from both policies, with or without preemption).
+
+## the demo site
+
+```bash
+cd web
+npm install
+npm run dev      # local dev server
+npm run build    # writes the static site to ../docs, which GitHub Pages serves
+```
+
+The built site in `docs/` is committed, so rebuild before pushing a change to `web/`. UI components are vendored as source under `web/src`: [BoardUI](https://www.boardui.com) (controls and design tokens, MIT), [React Bits](https://reactbits.dev) (split-flap board, status marks, count-up) and [Animate UI](https://animate-ui.com) (sliding number). Their licence files sit next to the code. Type is IBM Plex (OFL).
+
+## roadmap
+
+- [x] paged KV block manager
+- [x] continuous batching scheduler with preemption
+- [x] static vs continuous simulator
+- [x] PyTorch model runner on the paged KV cache, exactness tests vs full recompute
+- [x] real tokens/sec: continuous vs static vs one-at-a-time
+- [x] in-browser serving of the real model (JS port, logit parity with PyTorch)
+- [ ] serve a pretrained model (Qwen2.5-0.5B) on a GPU, tokens/sec vs vLLM
+  - done: Qwen2 on the paged KV cache and a safetensors loader, matching Hugging Face on randomly initialised checkpoints (CPU); stop tokens, read from the checkpoint and checked against Hugging Face `generate`
+  - done: the tokenizer, with streaming decode, matching Hugging Face `tokenizers`; the chat template (no tool calls), matching `apply_chat_template`
+  - done: device placement and dtype. `load_qwen2(dir, dtype="auto", device="cuda")` reads the checkpoint's own dtype (bf16 for Qwen2.5) straight onto the device, and the KV cache, indices and masks follow the model there. Checked on CPU: meta-device tests prove the runner makes nothing off the model's device, and bf16 logits are as close to fp32 as Hugging Face's own bf16. The CUDA test is written but skipped without a GPU. Left: the real weights and the GPU run
+- [ ] paged attention kernel (Triton first, then CUDA)
+- [x] prefix caching with ref-counted shared blocks
+- [x] chunked prefill to stop long prompts from stalling decode
+- [ ] CUDA graphs for decode
+  - done: graph-ready decode. Batch-size buckets, a padding slot in the KV cache, a fixed context width, static input buffers, and per-bucket capture/replay on CUDA with eager fallback. On CPU it's checked to match eager decode and naive recompute. Left: running the capture test and timing replay against eager decode on a GPU
+
+Every figure here is regenerated from real simulator runs: `pip install -e ".[viz]" && python scripts/make_figures.py`.
+
+MIT licensed.
