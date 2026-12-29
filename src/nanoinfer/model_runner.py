@@ -97,8 +97,12 @@ class ModelRunner:
 
     @torch.no_grad()
     def prefill(self, seq: Sequence, start: int | None = None,
-                end: int | None = None) -> torch.Tensor:
+                end: int | None = None, all_logits: bool = False) -> torch.Tensor:
         """Run tokens start..end-1 of `seq`; returns the logits after token end-1.
+
+        With `all_logits=True` it returns logits after every token run, shape [end-start, vocab]
+        (row i predicts the token at position start+i+1): speculative decoding verifies a whole
+        run of draft tokens with one such call.
 
         Positions 0..start-1 must already have K/V in the cache: shared prefix-cache blocks,
         or earlier chunks of a chunked prefill. The new tokens' queries attend over that K/V,
@@ -130,7 +134,7 @@ class ModelRunner:
                                                is_causal=mask is None)
             x = x + blk.proj(y.transpose(0, 1).reshape(n - start, -1))
             x = x + blk.mlp(x)
-        return m.logits(x[-1])
+        return m.logits(x) if all_logits else m.logits(x[-1])
 
     @torch.no_grad()
     def decode(self, seqs: list[Sequence]) -> torch.Tensor:

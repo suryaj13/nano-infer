@@ -31,6 +31,9 @@ def main() -> None:
     ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--out", default=str(ROOT / "models" / "tiny-shakespeare.pt"))
     ap.add_argument("--init", default=None, help="checkpoint to continue from (e.g. longer ctx)")
+    ap.add_argument("--n-layer", type=int, default=4)
+    ap.add_argument("--n-head", type=int, default=4)
+    ap.add_argument("--n-embd", type=int, default=128)
     a = ap.parse_args()
     torch.manual_seed(0)
 
@@ -44,7 +47,8 @@ def main() -> None:
     n = int(0.9 * len(ids))
     train, val = ids[:n], ids[n:]
 
-    model = GPT(GPTConfig(vocab_size=len(tok.chars)))
+    model = GPT(GPTConfig(vocab_size=len(tok.chars), n_layer=a.n_layer, n_head=a.n_head,
+                          n_embd=a.n_embd))
     prior_steps = 0
     if a.init:
         from nanoinfer.model import load
