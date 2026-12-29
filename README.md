@@ -102,6 +102,28 @@ A *decode stall* is one time a request that was mid-generation got a step with n
 python scripts/bench_chunked_prefill.py --requests 64 --batch 16 --budgets 64 128
 ```
 
+## speculative decoding
+
+`generate_speculative(target, draft, prompt, n, k)` (`speculative.py`): a cheap draft model guesses the next `k` tokens, then the target checks all of them in **one** forward pass over its paged KV cache (a `prefill` from its frontier through the guesses, with logits after every position). It keeps the longest run of guesses that match its own argmax and adds one token of its own (the correction, or a bonus if every guess was right), so each target pass yields 1 to k+1 tokens and the output is exactly the target's greedy output. Rejected guesses leave stale K/V past each model's frontier; nothing is erased, because the next pass starts at the frontier and `prefill` writes a position before attention reads it. Two drafts: `layer_skip_draft(model, n)`, the target's own first `n` layers sharing its weights (no training), and a separately trained 1-layer GPT (`models/tiny-shakespeare-draft.pt`, 0.05M parameters, val loss 1.889, 3 minutes of `scripts/train_tiny.py --steps 2000 --n-layer 1 --n-head 2 --n-embd 64`).
+
+Target: the 0.8M GPT. 8 requests x 128 tokens, one at a time, greedy, seed 0, median of 5 runs on a 2-thread cloud CPU (Intel Xeon @ 2.60GHz). Every output is checked against plain greedy before the table prints:
+
+| draft | k | acceptance | tokens / target pass | tokens/sec |
+|---|---|---|---|---|
+| none (plain greedy on the paged cache) | - | - | 1.00 | 777 |
+| first 1 of 4 layers | 1 | 17.2% | 1.17 | 573 |
+| first 3 of 4 layers | 1 | 46.8% | 1.46 | 499 |
+| first 3 of 4 layers | 4 | 22.3% | 1.86 | 353 |
+| trained 1-layer GPT | 1 | 44.2% | 1.43 | 728 |
+| trained 1-layer GPT | 2 | 32.5% | 1.63 | 562 |
+| trained 1-layer GPT | 4 | 20.6% | 1.79 | 383 |
+
+**Identical outputs, up to 1.86x fewer target passes, and slower on this CPU.** That's the honest result. Speculation pays when checking k+1 tokens costs about the same as decoding one and the draft is far cheaper than the target. Neither holds here: on CPU a 5-token verify takes 1.82 ms against 1.32 ms for a 1-token step, and the 1-layer draft still costs 0.38 ms per guess, about 0.29 of a target step, because at 0.8M parameters per-call overhead is a big share of the cost (median of 300 calls each at a 100-token context, same CPU). Char-level greedy text from a much weaker model also agrees with the target less than half the time. Tokens per target pass is the hardware-independent column; it's what a memory-bound GPU decode with a big target would turn into speed, which I haven't measured. `tests/test_speculative.py` checks exact equality with naive greedy for every layer-skip depth and several k, with a perfect draft (exactly k+1 tokens per pass), an unrelated random draft, stop tokens (including one the draft guesses right), a one-token budget, and Qwen2 with grouped-query attention; mutating either frontier update makes them fail.
+
+```bash
+python scripts/bench_speculative.py --requests 8 --tokens 128 --drafts 1 3 trained --ks 1 2 4 --repeats 5
+```
+
 ## how it works
 
 ```mermaid
@@ -124,6 +146,7 @@ flowchart LR
 - **`model.py` / `model_runner.py`**: the GPT, and serving it through the paged KV cache (prefill writes K/V for every token, decode gathers K/V through block tables).
 - **`qwen2.py`**: the Qwen2 / Qwen2.5 architecture (RoPE, grouped-query attention, RMSNorm, SwiGLU) and `load_qwen2(dir, dtype=, device=)` for a local Hugging Face checkpoint (`pip install -e ".[hf]"`). It goes through the same runner and scheduler as the GPT; the cache stores only the K/V heads and expands them to the query heads at attention time. `tests/test_qwen2.py` checks logits and served tokens against Hugging Face's own Qwen2 on small random checkpoints, including under preemption, chunked prefill and prefix caching.
 - **`cuda_graph.py`**: decode laid out so a GPU can capture it as a CUDA graph (`serve_continuous(..., cuda_graphs=True)`). A graph replays fixed shapes at fixed addresses, so batches are padded up to vLLM's bucket sizes (1, 2, 4, 8, 16, 24, ...). Padding rows write to a reserved cache slot no sequence owns. Every row gathers a fixed `max_model_len` of K/V, with masking past its length, and inputs are copied into per-bucket static buffers. A batch that doesn't fit a bucket falls back to eager decode. On CPU the same fixed-shape path runs without capture: `tests/test_cuda_graph.py` checks it against eager decode (GPT and Qwen2 with GQA, exact and padded buckets), checks that padding never touches a real sequence's cache rows, and checks that serving through it matches naive recompute under preemption and chunked prefill. The capture/replay test is written but skipped without a GPU.
+- **`speculative.py`**: greedy speculative decoding: draft guesses, one target pass verifies them, KV frontiers roll back on rejection. `BlockManager.reserve` gives a sequence slots past its real length for the guesses, and `prefill(..., all_logits=True)` returns logits after every position.
 - **stop tokens**: `serve_continuous(..., stop_tokens=load_stop_tokens(dir))` ends a request as soon as it samples one, so its batch slot and KV blocks go to the next request. A request's length is then only an upper limit, and `finish_reasons` says which of the two ended it. The stop token stays in the output, as in Hugging Face `generate`.
 - **`tokenizer.py`**: the byte-level BPE tokenizer Qwen2.5 uses, from scratch. `load_tokenizer(dir)` reads a checkpoint's `tokenizer.json`; `encode(text, allow_special=False)` keeps a user who types `<|im_end|>` from ending their own turn; `StreamDecoder` turns tokens into text as they arrive, holding back a character until its last byte is in. `tests/test_tokenizer.py` checks ids and text against Hugging Face's `tokenizers` on a small vocabulary trained in the test, and `scripts/check_qwen_vocab.py` does the same on Qwen's real 151,643-token vocabulary.
 - **`chat.py`**: a list of chat messages into prompt tokens, in Qwen2.5's ChatML layout. Control tokens are placed by id and message text is always encoded as text, so a user who types `<|im_end|>` can't end their own turn and open a system one; rendering the template to one string and tokenizing that, the usual way, lets them. `load_chat_format(dir)` takes the default system message from the checkpoint's own Jinja template and refuses a template that lays out a few probe conversations differently. Tool calls aren't supported yet and raise. `tests/test_chat.py` checks ids against Hugging Face's `apply_chat_template` on the template published with Qwen2.5-7B-Instruct.
@@ -155,6 +178,8 @@ The built site in `docs/` is committed, so rebuild before pushing a change to `w
 - [ ] paged attention kernel (Triton first, then CUDA)
 - [x] prefix caching with ref-counted shared blocks
 - [x] chunked prefill to stop long prompts from stalling decode
+- [ ] speculative decoding
+  - done: greedy draft-and-verify for one sequence on the paged KV cache, exact against the target's own greedy output; layer-skip and trained drafts; acceptance, tokens per target pass and CPU tokens/sec measured. Left: sampled speculation (rejection sampling that keeps the target's distribution) and running it inside the batched scheduler
 - [ ] CUDA graphs for decode
   - done: graph-ready decode. Batch-size buckets, a padding slot in the KV cache, a fixed context width, static input buffers, and per-bucket capture/replay on CUDA with eager fallback. On CPU it's checked to match eager decode and naive recompute. Left: running the capture test and timing replay against eager decode on a GPU
 
