@@ -50,6 +50,9 @@ def main() -> None:
     ap.add_argument("--ks", type=int, nargs="+", default=[2, 4, 8])
     ap.add_argument("--repeats", type=int, default=3, help="report the median wall-clock run")
     ap.add_argument("--threads", type=int, default=0)
+    ap.add_argument("--temperature", type=float, default=0.0,
+                    help="> 0 samples instead (outputs then differ run to run, so the token check "
+                         "is skipped; tests/test_speculative.py checks the distribution)")
     a = ap.parse_args()
     if a.threads:
         torch.set_num_threads(a.threads)
@@ -57,13 +60,14 @@ def main() -> None:
     text = (ROOT / "data" / "tinyshakespeare.txt").read_text()
     prompts = make_prompts(text, tok, a.requests)
     total = a.requests * a.tokens
-    print(f"{a.requests} requests x {a.tokens} tokens, one at a time, "
+    mode = f"sampled at temperature {a.temperature:g}" if a.temperature > 0 else "greedy"
+    print(f"{a.requests} requests x {a.tokens} tokens, one at a time, {mode}, "
           f"{torch.get_num_threads()} CPU threads, median of {a.repeats}")
 
     def plain():
         t0 = time.perf_counter()
         s = serve_continuous(model, [(p, a.tokens) for p in prompts], max_num_seqs=1,
-                             num_blocks=64)
+                             num_blocks=64, temperature=a.temperature)
         return time.perf_counter() - t0, s.outputs
 
     runs = [plain() for _ in range(a.repeats)]
@@ -71,7 +75,7 @@ def main() -> None:
     ref = runs[0][1]
     print("\n| draft | k | acceptance | tokens / target pass | tokens/sec | vs plain |")
     print("|---|---|---|---|---|---|")
-    print(f"| none (plain greedy) | - | - | 1.00 | {total / base_s:,.0f} | 1.00x |")
+    print(f"| none (plain decoding) | - | - | 1.00 | {total / base_s:,.0f} | 1.00x |")
     for name in a.drafts:
         if name == "trained":
             draft = load(str(ROOT / "models" / "tiny-shakespeare-draft.pt"))[0]
@@ -83,9 +87,10 @@ def main() -> None:
             for rep in range(a.repeats):
                 t0 = time.perf_counter()
                 for i, p in enumerate(prompts):
-                    out, st = generate_speculative(model, draft, p, a.tokens, k=k)
+                    out, st = generate_speculative(model, draft, p, a.tokens, k=k,
+                                                   temperature=a.temperature, seed=i)
                     if rep == 0:
-                        if out != ref[i]:
+                        if a.temperature <= 0 and out != ref[i]:
                             raise SystemExit(f"output mismatch: draft {name}, k {k}, req {i}")
                         prop, acc, passes = prop + st.proposed, acc + st.accepted, \
                             passes + st.target_passes
