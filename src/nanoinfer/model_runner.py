@@ -164,6 +164,57 @@ class ModelRunner:
             x = x + blk.mlp(x)
         return m.logits(x)
 
+    @torch.no_grad()
+    def extend(self, seqs: list[Sequence], starts: list[int]) -> list[torch.Tensor]:
+        """Run tokens starts[i]..num_tokens-1 of every `seqs[i]` in one batched pass.
+
+        A ragged batch of short prefills: each sequence brings its own number of new tokens
+        (at least one), positions below its start must already have K/V. Returns, per
+        sequence, the logits after each of its new tokens ([n_i, vocab]; row j predicts
+        position starts[i] + j + 1). Speculative serving verifies every sequence's guesses with
+        one such call, and catches the draft up with another.
+
+        New tokens are packed into one flat run (as a varlen kernel would take them) for the
+        projections and MLP; only attention pads them out to [batch, longest run].
+        """
+        if len(seqs) != len(starts) or not seqs:
+            raise ValueError("need one start per sequence, and at least one sequence")
+        m, dev = self.model, self.device
+        lens = [s.num_tokens for s in seqs]
+        news = [n - st for n, st in zip(lens, starts, strict=True)]
+        if any(not 0 <= st < n for st, n in zip(starts, lens, strict=True)):
+            raise ValueError(f"bad extend starts {starts} for lengths {lens}")
+        b, q_len, t = len(seqs), max(news), max(lens)
+        ids = [tok for s, st in zip(seqs, starts, strict=True) for tok in s.tokens[st:]]
+        pos_list = [p for st, n in zip(starts, lens, strict=True) for p in range(st, n)]
+        pos = torch.tensor(pos_list, device=dev)
+        x, rope = m.embed(torch.tensor(ids, device=dev), pos)
+        new_slots = torch.tensor([sl for s, st, n in zip(seqs, starts, lens, strict=True)
+                                  for sl in self.cache.slot_list(s, st, n)], device=dev)
+        gather = torch.tensor([self.cache.slot_list(s, 0, n) + [0] * (t - n)
+                               for s, n in zip(seqs, lens, strict=True)], device=dev)
+        # flat token i sits at padded (row, col): row = its sequence, col = its offset there
+        row = torch.tensor([i for i, k in enumerate(news) for _ in range(k)], device=dev)
+        col = torch.tensor([j for k in news for j in range(k)], device=dev)
+        qpos = torch.zeros(b, q_len, dtype=torch.long, device=dev)
+        qpos[row, col] = pos
+        # key p is visible to query (i, j) if p <= its position; padded queries see key 0 only
+        # (any non-empty row avoids NaN; their outputs are dropped)
+        mask = torch.arange(t, device=dev)[None, None, :] <= qpos[:, :, None]  # [b, q, t]
+        for li, blk in enumerate(m.blocks):
+            q, k, v = blk.attn_inputs(x, rope)  # [N, h, d]
+            self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
+            qq = q.new_zeros(b, q_len, *q.shape[1:])
+            qq[row, col] = q
+            kk = expand_kv(self.cache.k[li][gather], m.cfg).transpose(1, 2)  # [b, h, t, d]
+            vv = expand_kv(self.cache.v[li][gather], m.cfg).transpose(1, 2)
+            y = F.scaled_dot_product_attention(qq.transpose(1, 2), kk, vv,
+                                               attn_mask=mask[:, None])  # [b, h, q, d]
+            y = y.transpose(1, 2)[row, col]  # back to flat [N, h, d]
+            x = x + blk.proj(y.reshape(len(ids), -1))
+            x = x + blk.mlp(x)
+        return list(m.logits(x).split(news))
+
     def sample(self, logits: torch.Tensor) -> list[int]:
         if logits.dim() == 1:
             logits = logits[None]

@@ -32,7 +32,8 @@ import torch.nn.functional as F
 from torch import nn
 
 from .block_manager import BlockManager
-from .model_runner import Model, ModelRunner, PagedKVCache
+from .model_runner import Model, ModelRunner, PagedKVCache, ServeStats
+from .scheduler import Scheduler
 from .sequence import Sequence
 
 
@@ -199,3 +200,182 @@ def generate_speculative(target: Model, draft: Model, prompt: list[int], n: int,
         d_front = min(d_front, t_front)
     return list(out), SpecStats(len(out), t_passes, d_passes, proposed, accepted,
                                 time.perf_counter() - t0)
+
+
+
+# -- speculative decoding inside the batched scheduler ------------------------------------
+
+@dataclass
+class SpecServeStats(ServeStats):
+    proposed: int = 0  # draft guesses sent to the target, over every request
+    accepted: int = 0  # of those, how many the target kept
+    decode_rows: int = 0  # (request, decode step) pairs: plain decoding emits one token each
+    draft_passes: int = 0  # batched draft forward calls, prefill calls included
+
+    @property
+    def acceptance_rate(self) -> float:
+        return self.accepted / self.proposed if self.proposed else 0.0
+
+    @property
+    def tokens_per_decode_row(self) -> float:
+        """Tokens a request gets per decode step it is in: 1.0 means the draft never helped."""
+        return (self.decode_rows + self.accepted) / self.decode_rows if self.decode_rows else 0.0
+
+
+class _SpecDecoder:
+    """One speculative decode step for a whole batch (see `serve_speculative`)."""
+
+    def __init__(self, tgt: ModelRunner, drf: ModelRunner, sched: Scheduler,
+                 temperature: float, top_k: int | None, stop: frozenset[int],
+                 gen: torch.Generator):
+        self.tgt, self.drf, self.sched = tgt, drf, sched
+        self.temperature, self.top_k, self.stop, self.gen = temperature, top_k, stop, gen
+        self.greedy = temperature <= 0
+        self.d_front: dict[int, int] = {}  # seq id -> draft has K/V for positions below this
+        self.proposed = self.accepted = self.rows = self.draft_passes = 0
+
+    def pick(self, logits: torch.Tensor) -> tuple[list[int], torch.Tensor | None]:
+        """One token per row of [b, vocab] logits, plus the distribution it was drawn from."""
+        if self.greedy:
+            return logits.argmax(-1).tolist(), None
+        dist = _probs(logits, self.temperature, self.top_k)
+        return torch.multinomial(dist, 1, generator=self.gen).squeeze(1).tolist(), dist
+
+    def prefilled(self, seq: Sequence, chunk_start: int, chunk_end: int) -> None:
+        """Mirror a target prefill chunk into the draft's cache."""
+        self.drf.prefill(seq, chunk_start, chunk_end)
+        self.draft_passes += 1
+        self.d_front[seq.id] = chunk_end
+
+    def forget(self, seq: Sequence) -> None:
+        self.d_front.pop(seq.id, None)  # preempted: its next prefill rewrites both caches
+
+    def step(self, seqs: list[Sequence]) -> list[list[int]]:
+        """Draft, verify and return the tokens each sequence keeps (1..k+1 each).
+
+        Guesses are put on `seq.output` while drafting (the runners read tokens from there)
+        and taken off again before returning; the caller appends what was kept through the
+        scheduler, which applies stop tokens and length limits.
+        """
+        base = [s.num_tokens for s in seqs]  # position of each sequence's first guess
+        kk = [self.sched.lookahead(s) for s in seqs]
+        q_rows: list[list[torch.Tensor]] = [[] for _ in seqs]
+        # draft, guess 0: catch each draft cache up to the last token and guess once
+        live = [i for i in range(len(seqs)) if kk[i] > 0]
+        for j in range(max(kk)):
+            live = [i for i in live if kk[i] > j]
+            group = [seqs[i] for i in live]
+            if j == 0:
+                rows = self.drf.extend(group, [self.d_front[s.id] for s in group])
+                logits = torch.stack([r[-1] for r in rows])
+            else:
+                logits = self.drf.decode(group)
+            self.draft_passes += 1
+            toks, dist = self.pick(logits)
+            for r, (i, tok) in enumerate(zip(live, toks, strict=True)):
+                seqs[i].output.append(tok)
+                if dist is not None:
+                    q_rows[i].append(dist[r])
+        # target: the last real token plus every guess, all sequences in one pass
+        rows = self.tgt.extend(seqs, [b - 1 for b in base])
+        kept_all = []
+        for i, seq in enumerate(seqs):
+            guesses = seq.output[len(seq.output) - kk[i]:] if kk[i] else []
+            if self.greedy:
+                kept, acc = _verify_greedy(rows[i], guesses, self.stop)
+            else:
+                p = _probs(rows[i], self.temperature, self.top_k)
+                q = torch.stack(q_rows[i]) if q_rows[i] else p[:0]
+                kept, acc = _verify_sampled(p, q, guesses, self.stop, self.gen)
+            del seq.output[len(seq.output) - kk[i]:]
+            # the draft ran positions base-1 .. base+kk-2; the target will want base+len(kept)-1
+            if kk[i]:
+                self.d_front[seq.id] = base[i] - 1 + kk[i]
+            self.d_front[seq.id] = min(self.d_front[seq.id], base[i] + len(kept) - 1)
+            self.proposed += kk[i]
+            self.accepted += acc
+            kept_all.append(kept)
+        self.rows += len(seqs)
+        return kept_all
+
+
+@torch.no_grad()
+def serve_speculative(target: Model, draft: Model, requests: list[tuple[list[int], int]],
+                      k: int = 4, max_num_seqs: int = 32, num_blocks: int = 512,
+                      block_size: int = 16, enable_prefix_caching: bool = False,
+                      enable_chunked_prefill: bool = False, max_num_batched_tokens: int = 512,
+                      stop_tokens: Iterable[int] = (), temperature: float = 0.0,
+                      top_k: int | None = None, seed: int = 0) -> SpecServeStats:
+    """`serve_continuous` with every decode step speculative: draft k, verify in one pass.
+
+    The scheduler is the same one (`num_lookahead_slots=k` gives each decode room for its
+    guesses), and both models share its BlockManager: a position lives in the same cache row
+    of the target's KV pool and of the draft's, so one block table serves both, and
+    preemption, prefix caching and chunked prefill work unchanged. Each decode step:
+
+    1. draft: one ragged `ModelRunner.extend` catches each sequence's draft cache up to its
+       last token and guesses once, then batched `decode` calls make the other guesses. A
+       sequence near its token limit guesses fewer (`Scheduler.lookahead`).
+    2. target: one ragged `extend` over every sequence's last token plus its guesses gives
+       logits at each guess position; verification is the same as `generate_speculative`
+       (greedy, or speculative sampling with `temperature > 0`).
+    3. each sequence keeps its accepted guesses plus the target's own token: 1..k+1 tokens.
+
+    Greedy output is token-for-token what `serve_continuous` gives for the target alone.
+
+    Between steps the target has K/V for every position before a running sequence's last
+    token. The draft can lag one position behind that, after a step where every guess was
+    accepted (the last guess never went through the draft); step 1 catches it up.
+    """
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
+    if top_k is not None and top_k < 1:
+        raise ValueError(f"top_k must be >= 1, got {top_k}")
+    _check_pair(target, draft)
+    stop = frozenset(stop_tokens)
+    bm = BlockManager(num_blocks, block_size, enable_prefix_caching=enable_prefix_caching)
+    sched = Scheduler(bm, max_num_seqs=max_num_seqs, max_prefill_tokens=4096,
+                      enable_chunked_prefill=enable_chunked_prefill,
+                      max_num_batched_tokens=max_num_batched_tokens, num_lookahead_slots=k)
+    tgt = ModelRunner(target, PagedKVCache(target, bm))
+    gen = torch.Generator(device=tgt.device).manual_seed(seed)
+    spec = _SpecDecoder(tgt, ModelRunner(draft, PagedKVCache(draft, bm)), sched,
+                        temperature, top_k, stop, gen)
+    seqs = []
+    for prompt, n in requests:
+        seq = Sequence(prompt=list(prompt), max_new_tokens=n, stop_tokens=stop)
+        sched.add(seq)
+        seqs.append(seq)
+    emitted: dict[int, list[float]] = {s.id: [] for s in seqs}
+    t0, passes, stalls = time.perf_counter(), 0, 0
+    while sched.has_work:
+        decoding = [s for s in sched.running if not sched.is_prefilling(s)]
+        batch = sched.schedule()
+        if batch.empty:
+            raise RuntimeError("scheduler stalled")
+        stalls += sum(s not in batch.decode for s in decoding)
+        for s in batch.preempted:
+            spec.forget(s)
+        new_tokens = spec.step(batch.decode) if batch.decode else []
+        for seq, chunk in zip(batch.prefill, batch.chunks, strict=True):
+            logits = tgt.prefill(seq, chunk.start, chunk.end)
+            spec.prefilled(seq, chunk.start, chunk.end)
+            if chunk.final:
+                new_tokens.append(spec.pick(logits[None])[0])
+        emitting = batch.seqs
+        before = [len(s.output) for s in emitting]
+        sched.update_multi(batch, new_tokens)
+        now = time.perf_counter() - t0
+        for s, b in zip(emitting, before, strict=True):
+            emitted[s.id] += [now] * (len(s.output) - b)
+        passes += 1
+    ttft = [emitted[s.id][0] for s in seqs]
+    itl = [b - a for s in seqs for a, b in zip(emitted[s.id], emitted[s.id][1:])]
+    return SpecServeStats(
+        f"speculative continuous batching (k={k})", len(requests),
+        sum(len(s.output) for s in seqs), time.perf_counter() - t0, passes,
+        sched.num_preemptions, {i: s.output for i, s in enumerate(seqs)},
+        sched.num_prefill_tokens, bm.prefix_hit_rate, ttft, itl, stalls,
+        {i: s.finish_reason for i, s in enumerate(seqs)},
+        proposed=spec.proposed, accepted=spec.accepted, decode_rows=spec.rows,
+        draft_passes=spec.draft_passes)
