@@ -13,6 +13,12 @@ Running decodes are scheduled first (one token each), and whatever budget is lef
 prefill, split into chunks: a prompt longer than the leftover budget is prefilled across
 several steps, while decodes keep advancing every step. A sequence only samples a token when
 its *final* chunk runs.
+
+Lookahead slots (`num_lookahead_slots=k`, for speculative decoding): a decode step may write K/V
+for up to `k` draft guesses past a sequence's last token, so each scheduled decode gets slots
+for `num_tokens + k` positions (capped where its token budget ends) instead of `num_tokens`,
+and preemption triggers when those can't be found. With chunked prefill each decode then
+counts `1 + k` tokens against the step budget, since verifying it runs that many.
 """
 
 from __future__ import annotations
@@ -58,10 +64,15 @@ class Batch:
 class Scheduler:
     def __init__(self, blocks: BlockManager, max_num_seqs: int = 64,
                  max_prefill_tokens: int = 4096, enable_chunked_prefill: bool = False,
-                 max_num_batched_tokens: int = 512):
-        if enable_chunked_prefill and max_num_batched_tokens < max_num_seqs:
+                 max_num_batched_tokens: int = 512, num_lookahead_slots: int = 0):
+        if num_lookahead_slots < 0:
+            raise ValueError(f"num_lookahead_slots must be >= 0, got {num_lookahead_slots}")
+        per_decode = 1 + num_lookahead_slots
+        if enable_chunked_prefill and max_num_batched_tokens < max_num_seqs * per_decode:
             # otherwise a full batch of decodes alone could exceed the budget
-            raise ValueError("max_num_batched_tokens must be >= max_num_seqs")
+            raise ValueError("max_num_batched_tokens must be >= max_num_seqs * "
+                             "(1 + num_lookahead_slots)")
+        self.num_lookahead_slots = num_lookahead_slots
         self.blocks = blocks
         self.max_num_seqs, self.max_prefill_tokens = max_num_seqs, max_prefill_tokens
         self.enable_chunked_prefill = enable_chunked_prefill
@@ -84,6 +95,14 @@ class Scheduler:
     def is_prefilling(self, seq: Sequence) -> bool:
         """True while `seq` is admitted but some of its prompt hasn't been prefilled yet."""
         return seq.id in self._prefilled
+
+    def lookahead(self, seq: Sequence) -> int:
+        """Draft guesses `seq` may take this step: `num_lookahead_slots`, but never so many
+        that the guesses plus the target's own token would pass `max_new_tokens`."""
+        return max(0, min(self.num_lookahead_slots, seq.max_new_tokens - len(seq.output) - 1))
+
+    def _slots_wanted(self, seq: Sequence) -> int:
+        return seq.num_tokens + self.lookahead(seq)
 
     def schedule(self) -> Batch:
         if self.enable_chunked_prefill:
@@ -122,21 +141,22 @@ class Scheduler:
         for seq in list(self.running):
             if seq not in self.running or self.is_prefilling(seq):
                 continue  # preempted earlier in this loop, or no token to decode yet
-            while not self.blocks.can_append(seq):
+            want = self._slots_wanted(seq)
+            while not self.blocks.can_reserve(seq, want):
                 victim = self.running[-1]
                 self._preempt(victim)
                 batch.preempted.append(victim)
                 if victim is seq:
                     break
             if seq in self.running:
-                self.blocks.append_slot(seq)
+                self.blocks.reserve(seq, want)
                 batch.decode.append(seq)
 
     def _schedule_chunked(self) -> Batch:
         batch = Batch()
         # 1) decodes first: they are what a user is waiting on token by token
         self._schedule_decodes(batch)
-        budget = self.max_num_batched_tokens - len(batch.decode)
+        budget = self.max_num_batched_tokens - sum(1 + self.lookahead(s) for s in batch.decode)
 
         # 2) continue prompts already mid-prefill, oldest first
         for seq in self.running:
@@ -184,9 +204,22 @@ class Scheduler:
 
     def update(self, batch: Batch, next_tokens: list[int]) -> list[Sequence]:
         """Feed one sampled token per sequence in `batch.seqs`; returns sequences that finished."""
+        return self.update_multi(batch, [[t] for t in next_tokens])
+
+    def update_multi(self, batch: Batch, new_tokens: list[list[int]]) -> list[Sequence]:
+        """Feed a run of tokens per sequence in `batch.seqs` (speculative decoding emits 1..k+1).
+
+        Tokens are appended in order until the sequence finishes; any left after a stop token
+        or the length limit are dropped. Returns the sequences that finished.
+        """
         finished = []
-        for seq, tok in zip(batch.seqs, next_tokens, strict=True):
-            seq.append(tok)
+        for seq, toks in zip(batch.seqs, new_tokens, strict=True):
+            if not toks:
+                raise ValueError(f"seq {seq.id} got no token this step")
+            for tok in toks:
+                seq.append(tok)
+                if seq.done:
+                    break
             if seq.done:
                 self.running.remove(seq)
                 self.blocks.free(seq)

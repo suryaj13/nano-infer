@@ -111,6 +111,10 @@ class BlockManager:
     def can_append(self, seq: Sequence) -> bool:
         return not self.needs_new_block(seq) or self.num_free > 0
 
+    def can_reserve(self, seq: Sequence, num_tokens: int) -> bool:
+        """True if `reserve(seq, num_tokens)` would succeed right now."""
+        return self.blocks_needed(num_tokens) - len(self.tables[seq.id]) <= self.num_free
+
     def slot(self, seq: Sequence, pos: int) -> int:
         """Physical slot index for token position `pos` (what the attention kernel reads)."""
         block = self.tables[seq.id][pos // self.block_size]
