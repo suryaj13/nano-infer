@@ -135,6 +135,27 @@ python scripts/bench_speculative.py --requests 8 --tokens 128 --drafts 1 3 train
 
 Acceptance is higher than greedy because a guess can be accepted without being the target's top token. The 1.04x on the k=1 row is inside this CPU's run-to-run noise: the plain baseline measured anywhere from 628 to 812 tokens/sec across today's runs, so it isn't a speedup claim.
 
+**Inside the batched scheduler.** `serve_speculative(target, draft, requests, k)` runs speculation for every request in a continuous batch, on the same scheduler. `num_lookahead_slots=k` makes each decode reserve slots for its guesses (capped where its token budget ends, and preempting when they don't fit), and both models share one BlockManager: a position sits in the same row of the target's KV pool and the draft's, so preemption, prefix caching and chunked prefill need no changes. Each step is one ragged `ModelRunner.extend` that catches every draft cache up and guesses once, batched draft decodes for the other guesses, then one ragged `extend` of the target over each sequence's last token plus its guesses. `tests/test_spec_serving.py` checks greedy output token-for-token against `serve_continuous` with the target alone (layer-skip, perfect and unrelated drafts, preemption, chunked prefill with prefix caching, stop tokens, Qwen2 with GQA), and sampled output against the target's exact distribution: 3,000 copies of one prompt in a single batched run give χ² below the 0.1% cutoff against the target and over 500 against the draft. Skipping the draft's catch-up after an all-accepted step leaves outputs exact but drops the perfect draft below k+1 tokens per step, and the tests catch that too.
+
+Does batching rescue it on CPU? No. 32 requests x 128 tokens, greedy, seed 0, median of 3, 2 threads of an Intel Xeon @ 2.10GHz cloud CPU; every output is checked against the plain run first:
+
+| max_num_seqs | draft | k | acceptance | tokens / decode step | tokens/sec | vs plain |
+|---|---|---|---|---|---|---|
+| 1 | none (plain) | - | - | 1.00 | 1,115 | 1.00x |
+| 1 | trained 1-layer GPT | 2 | 32.4% | 1.64 | 889 | 0.80x |
+| 8 | none (plain) | - | - | 1.00 | 3,807 | 1.00x |
+| 8 | trained 1-layer GPT | 1 | 43.2% | 1.43 | 3,202 | 0.84x |
+| 32 | none (plain) | - | - | 1.00 | 5,376 | 1.00x |
+| 32 | trained 1-layer GPT | 1 | 43.2% | 1.43 | 4,443 | 0.83x |
+| 32 | trained 1-layer GPT | 4 | 20.2% | 1.79 | 3,281 | 0.61x |
+| 32 | first 3 of 4 layers | 4 | 23.2% | 1.91 | 2,035 | 0.38x |
+
+Batching makes everything faster (plain decoding goes from 1,115 to 5,376 tokens/sec) but speculation stays behind at every batch size: the best row is 0.84x. Batching spreads per-call overhead over more sequences, but it does that for plain decoding too, and each speculative step still adds k draft calls and a (k+1)-token verify per sequence. Acceptance and tokens per step don't move with batch size, as they should not: they depend only on the two models. The full grid (both drafts, k = 1, 2, 4) is printed by:
+
+```bash
+python scripts/bench_spec_serving.py --requests 32 --tokens 128 --batch 1 8 32 --drafts trained 3 --ks 1 2 4
+```
+
 ## how it works
 
 ```mermaid
@@ -157,7 +178,7 @@ flowchart LR
 - **`model.py` / `model_runner.py`**: the GPT, and serving it through the paged KV cache (prefill writes K/V for every token, decode gathers K/V through block tables).
 - **`qwen2.py`**: the Qwen2 / Qwen2.5 architecture (RoPE, grouped-query attention, RMSNorm, SwiGLU) and `load_qwen2(dir, dtype=, device=)` for a local Hugging Face checkpoint (`pip install -e ".[hf]"`). It goes through the same runner and scheduler as the GPT; the cache stores only the K/V heads and expands them to the query heads at attention time. `tests/test_qwen2.py` checks logits and served tokens against Hugging Face's own Qwen2 on small random checkpoints, including under preemption, chunked prefill and prefix caching.
 - **`cuda_graph.py`**: decode laid out so a GPU can capture it as a CUDA graph (`serve_continuous(..., cuda_graphs=True)`). A graph replays fixed shapes at fixed addresses, so batches are padded up to vLLM's bucket sizes (1, 2, 4, 8, 16, 24, ...). Padding rows write to a reserved cache slot no sequence owns. Every row gathers a fixed `max_model_len` of K/V, with masking past its length, and inputs are copied into per-bucket static buffers. A batch that doesn't fit a bucket falls back to eager decode. On CPU the same fixed-shape path runs without capture: `tests/test_cuda_graph.py` checks it against eager decode (GPT and Qwen2 with GQA, exact and padded buckets), checks that padding never touches a real sequence's cache rows, and checks that serving through it matches naive recompute under preemption and chunked prefill. The capture/replay test is written but skipped without a GPU.
-- **`speculative.py`**: speculative decoding, greedy or sampled: draft guesses, one target pass verifies them, KV frontiers roll back on rejection. `BlockManager.reserve` gives a sequence slots past its real length for the guesses, and `prefill(..., all_logits=True)` returns logits after every position.
+- **`speculative.py`**: speculative decoding, greedy or sampled: draft guesses, one target pass verifies them, KV frontiers roll back on rejection. `BlockManager.reserve` gives a sequence slots past its real length for the guesses, and `prefill(..., all_logits=True)` returns logits after every position. `serve_speculative` runs it for a whole continuous batch: `Scheduler(num_lookahead_slots=k)` reserves the guess slots, and `ModelRunner.extend` is a ragged batched prefill that verifies every sequence's guesses in one call.
 - **stop tokens**: `serve_continuous(..., stop_tokens=load_stop_tokens(dir))` ends a request as soon as it samples one, so its batch slot and KV blocks go to the next request. A request's length is then only an upper limit, and `finish_reasons` says which of the two ended it. The stop token stays in the output, as in Hugging Face `generate`.
 - **`tokenizer.py`**: the byte-level BPE tokenizer Qwen2.5 uses, from scratch. `load_tokenizer(dir)` reads a checkpoint's `tokenizer.json`; `encode(text, allow_special=False)` keeps a user who types `<|im_end|>` from ending their own turn; `StreamDecoder` turns tokens into text as they arrive, holding back a character until its last byte is in. `tests/test_tokenizer.py` checks ids and text against Hugging Face's `tokenizers` on a small vocabulary trained in the test, and `scripts/check_qwen_vocab.py` does the same on Qwen's real 151,643-token vocabulary.
 - **`chat.py`**: a list of chat messages into prompt tokens, in Qwen2.5's ChatML layout. Control tokens are placed by id and message text is always encoded as text, so a user who types `<|im_end|>` can't end their own turn and open a system one; rendering the template to one string and tokenizing that, the usual way, lets them. `load_chat_format(dir)` takes the default system message from the checkpoint's own Jinja template and refuses a template that lays out a few probe conversations differently. Tool calls aren't supported yet and raise. `tests/test_chat.py` checks ids against Hugging Face's `apply_chat_template` on the template published with Qwen2.5-7B-Instruct.
@@ -191,7 +212,8 @@ The built site in `docs/` is committed, so rebuild before pushing a change to `w
 - [x] chunked prefill to stop long prompts from stalling decode
 - [ ] speculative decoding
   - done: greedy draft-and-verify for one sequence on the paged KV cache, exact against the target's own greedy output; layer-skip and trained drafts; acceptance, tokens per target pass and CPU tokens/sec measured
-  - done: sampled speculation (temperature, top-k) that keeps the target's distribution, checked by exact enumeration. Left: running it inside the batched scheduler
+  - done: sampled speculation (temperature, top-k) that keeps the target's distribution, checked by exact enumeration
+  - done: speculation inside the batched scheduler (`serve_speculative`): lookahead slots in the scheduler, one block table for both models, ragged batched verify; exact against the target served alone under preemption, chunked prefill, prefix caching and stop tokens, and distribution-checked when sampled. Measured on CPU at batch 1, 8 and 32 (slower than plain at every size). Left: a GPU measurement
 - [ ] CUDA graphs for decode
   - done: graph-ready decode. Batch-size buckets, a padding slot in the KV cache, a fixed context width, static input buffers, and per-bucket capture/replay on CUDA with eager fallback. On CPU it's checked to match eager decode and naive recompute. Left: running the capture test and timing replay against eager decode on a GPU
 
