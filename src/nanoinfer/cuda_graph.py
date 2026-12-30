@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from .model import expand_kv
+from .model import expand_kv, gather_rows
 from .sequence import Sequence
 
 if TYPE_CHECKING:
@@ -108,8 +108,8 @@ class DecodeGraphs:
         for li, blk in enumerate(m.blocks):
             q, k, v = blk.attn_inputs(x, rope)  # [B, h, d]
             cache.k[li][buf["slots"]], cache.v[li][buf["slots"]] = k, v
-            kk = expand_kv(cache.k[li][buf["gather"]], m.cfg).transpose(1, 2)  # [B, h, T, d]
-            vv = expand_kv(cache.v[li][buf["gather"]], m.cfg).transpose(1, 2)
+            kk = expand_kv(gather_rows(cache.k[li], buf["gather"]), m.cfg).transpose(1, 2)
+            vv = expand_kv(gather_rows(cache.v[li], buf["gather"]), m.cfg).transpose(1, 2)
             y = F.scaled_dot_product_attention(q[:, :, None, :], kk, vv, attn_mask=mask)
             x = x + blk.proj(y.reshape(x.shape[0], -1))
             x = x + blk.mlp(x)

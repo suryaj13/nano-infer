@@ -31,6 +31,16 @@ class GPTConfig:
         return self.n_head  # plain multi-head attention: one K/V head per query head
 
 
+def gather_rows(t: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """`t[idx]` for a cache tensor [rows, ...] and an integer index of any shape.
+
+    Same result as advanced indexing, through `index_select` on the flattened index, which
+    PyTorch's CPU kernels run 2-3x faster for paged-attention gathers (scripts/bench_serving.py).
+    Used by every paged-attention gather in model_runner.py and cuda_graph.py.
+    """
+    return t.index_select(0, idx.reshape(-1)).view(*idx.shape, *t.shape[1:])
+
+
 def expand_kv(x: torch.Tensor, cfg) -> torch.Tensor:
     """[..., n_kv_head, head_dim] -> [..., n_head, head_dim]: each K/V head serves a group of
     consecutive query heads (grouped-query attention). A no-op for plain multi-head attention."""

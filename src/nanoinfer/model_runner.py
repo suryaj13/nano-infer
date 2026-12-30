@@ -37,7 +37,7 @@ import torch.nn.functional as F
 
 from .block_manager import BlockManager
 from .cuda_graph import DecodeGraphs, default_batch_sizes
-from .model import GPT, expand_kv
+from .model import GPT, expand_kv, gather_rows
 from .qwen2 import Qwen2
 from .scheduler import Batch, Scheduler
 from .sequence import Sequence
@@ -127,7 +127,8 @@ class ModelRunner:
             q, k, v = blk.attn_inputs(x, rope)
             self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
             if start:
-                k, v = self.cache.k[li][all_slots], self.cache.v[li][all_slots]
+                k = gather_rows(self.cache.k[li], all_slots)
+                v = gather_rows(self.cache.v[li], all_slots)
             k, v = expand_kv(k, m.cfg), expand_kv(v, m.cfg)
             y = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1),
                                                v.transpose(0, 1), attn_mask=mask,
@@ -156,8 +157,8 @@ class ModelRunner:
         for li, blk in enumerate(m.blocks):
             q, k, v = blk.attn_inputs(x, rope)  # [b, h, d]
             self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
-            kk = expand_kv(self.cache.k[li][gather], m.cfg).transpose(1, 2)  # [b, h, t, d]
-            vv = expand_kv(self.cache.v[li][gather], m.cfg).transpose(1, 2)
+            kk = expand_kv(gather_rows(self.cache.k[li], gather), m.cfg).transpose(1, 2)
+            vv = expand_kv(gather_rows(self.cache.v[li], gather), m.cfg).transpose(1, 2)
             y = F.scaled_dot_product_attention(q[:, :, None, :], kk, vv,
                                                attn_mask=mask[:, None, None, :])
             x = x + blk.proj(y.reshape(b, -1))
@@ -206,8 +207,8 @@ class ModelRunner:
             self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
             qq = q.new_zeros(b, q_len, *q.shape[1:])
             qq[row, col] = q
-            kk = expand_kv(self.cache.k[li][gather], m.cfg).transpose(1, 2)  # [b, h, t, d]
-            vv = expand_kv(self.cache.v[li][gather], m.cfg).transpose(1, 2)
+            kk = expand_kv(gather_rows(self.cache.k[li], gather), m.cfg).transpose(1, 2)
+            vv = expand_kv(gather_rows(self.cache.v[li], gather), m.cfg).transpose(1, 2)
             y = F.scaled_dot_product_attention(qq.transpose(1, 2), kk, vv,
                                                attn_mask=mask[:, None])  # [b, h, q, d]
             y = y.transpose(1, 2)[row, col]  # back to flat [N, h, d]

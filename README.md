@@ -29,6 +29,16 @@ pip install -e ".[gpu,dev]"
 python scripts/bench_serving.py --requests 64 --batch 16
 ```
 
+**Gathers through `index_select`.** Paged attention gathers every sequence's K/V rows out of the cache on every layer of every step. `gather_rows` (model.py) does it with `index_select` on the flattened block-table index instead of advanced indexing: the same tensor, 154 µs instead of 391 µs for a [32, 190] gather out of a 6,400-row cache. Same command as above on a 2-vCPU Intel Xeon @ 2.10GHz cloud container, two runs of the script (each a median of 5) before and after, outputs identical:
+
+| policy | before (tokens/sec) | after (tokens/sec) |
+|---|---|---|
+| one request at a time | 1,125 / 1,163 | 1,159 / 1,139 |
+| static batching | 1,662 / 1,711 | 2,044 / 1,881 |
+| continuous batching | 3,493 / 3,673 | 3,972 / 4,263 |
+
+Batched decoding gains about 15% on average of the two runs (3,583 → 4,118 continuous, 1,687 → 1,963 static; this CPU is noisy run to run); one request at a time doesn't move, because its gathers are small. The table at the top is from an earlier machine and stays as it was measured.
+
 **A real model caught a bug the simulator couldn't.** The first time the runner wrote K/V through the block tables, it crashed. The `BlockManager` had an off-by-one: the token sampled right after prefill never got a slot reserved. A model-free simulation only counts slots, so it never noticed, but a real model writes into them. The fix ([`block_manager.py`](src/nanoinfer/block_manager.py)) left the 2.69x headline unchanged and moved the memory-pressure run from 200 to 212 preemptions.
 
 ## scheduler simulation (500 requests)
@@ -137,20 +147,20 @@ Acceptance is higher than greedy because a guess can be accepted without being t
 
 **Inside the batched scheduler.** `serve_speculative(target, draft, requests, k)` runs speculation for every request in a continuous batch, on the same scheduler. `num_lookahead_slots=k` makes each decode reserve slots for its guesses (capped where its token budget ends, and preempting when they don't fit), and both models share one BlockManager: a position sits in the same row of the target's KV pool and the draft's, so preemption, prefix caching and chunked prefill need no changes. Each step is one ragged `ModelRunner.extend` that catches every draft cache up and guesses once, batched draft decodes for the other guesses, then one ragged `extend` of the target over each sequence's last token plus its guesses. `tests/test_spec_serving.py` checks greedy output token-for-token against `serve_continuous` with the target alone (layer-skip, perfect and unrelated drafts, preemption, chunked prefill with prefix caching, stop tokens, Qwen2 with GQA), and sampled output against the target's exact distribution: 3,000 copies of one prompt in a single batched run give χ² below the 0.1% cutoff against the target and over 500 against the draft. Skipping the draft's catch-up after an all-accepted step leaves outputs exact but drops the perfect draft below k+1 tokens per step, and the tests catch that too.
 
-Does batching rescue it on CPU? No. 32 requests x 128 tokens, greedy, seed 0, median of 3, 2 threads of an Intel Xeon @ 2.10GHz cloud CPU; every output is checked against the plain run first:
+Does batching rescue it on CPU? No. 32 requests x 128 tokens, greedy, seed 0, median of 3, 2 threads of an Intel Xeon @ 2.10GHz cloud CPU, with the `index_select` gathers described above; every output is checked against the plain run first:
 
 | max_num_seqs | draft | k | acceptance | tokens / decode step | tokens/sec | vs plain |
 |---|---|---|---|---|---|---|
-| 1 | none (plain) | - | - | 1.00 | 1,115 | 1.00x |
-| 1 | trained 1-layer GPT | 2 | 32.4% | 1.64 | 889 | 0.80x |
-| 8 | none (plain) | - | - | 1.00 | 3,807 | 1.00x |
-| 8 | trained 1-layer GPT | 1 | 43.2% | 1.43 | 3,202 | 0.84x |
-| 32 | none (plain) | - | - | 1.00 | 5,376 | 1.00x |
-| 32 | trained 1-layer GPT | 1 | 43.2% | 1.43 | 4,443 | 0.83x |
-| 32 | trained 1-layer GPT | 4 | 20.2% | 1.79 | 3,281 | 0.61x |
-| 32 | first 3 of 4 layers | 4 | 23.2% | 1.91 | 2,035 | 0.38x |
+| 1 | none (plain) | - | - | 1.00 | 1,176 | 1.00x |
+| 1 | trained 1-layer GPT | 2 | 32.4% | 1.64 | 955 | 0.81x |
+| 8 | none (plain) | - | - | 1.00 | 4,208 | 1.00x |
+| 8 | trained 1-layer GPT | 1 | 43.2% | 1.43 | 3,414 | 0.81x |
+| 32 | none (plain) | - | - | 1.00 | 6,876 | 1.00x |
+| 32 | trained 1-layer GPT | 1 | 43.2% | 1.43 | 5,868 | 0.85x |
+| 32 | trained 1-layer GPT | 4 | 20.2% | 1.79 | 3,875 | 0.56x |
+| 32 | first 3 of 4 layers | 4 | 23.2% | 1.91 | 2,612 | 0.38x |
 
-Batching makes everything faster (plain decoding goes from 1,115 to 5,376 tokens/sec) but speculation stays behind at every batch size: the best row is 0.84x. Batching spreads per-call overhead over more sequences, but it does that for plain decoding too, and each speculative step still adds k draft calls and a (k+1)-token verify per sequence. Acceptance and tokens per step don't move with batch size, as they should not: they depend only on the two models. The full grid (both drafts, k = 1, 2, 4) is printed by:
+Batching makes everything faster (plain decoding goes from 1,176 to 6,876 tokens/sec) but speculation stays behind at every batch size: the best row is 0.85x. Batching spreads per-call overhead over more sequences, but it does that for plain decoding too, and each speculative step still adds k draft calls and a (k+1)-token verify per sequence. Acceptance and tokens per step don't move with batch size, as they should not: they depend only on the two models. The full grid (both drafts, k = 1, 2, 4) is printed by:
 
 ```bash
 python scripts/bench_spec_serving.py --requests 32 --tokens 128 --batch 1 8 32 --drafts trained 3 --ks 1 2 4
