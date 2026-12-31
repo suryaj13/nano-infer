@@ -1,9 +1,10 @@
 """Serve a real GPT through the paged KV cache, driven by the same Scheduler + BlockManager.
 
 KV memory is one tensor per layer of shape [num_blocks * block_size, n_kv_head, head_dim]. A
-sequence's tokens live wherever its block table points, so attention has to *gather* K/V
-through the block table: that's paged attention (a PyTorch reference version; a fused
-kernel is next on the roadmap).
+sequence's tokens live wherever its block table points, so attention has to read K/V
+through the block table: that's paged attention. By default decode gathers K/V into a padded
+tensor and runs SDPA; `attn_backend="triton"` uses the fused kernel in `paged_attention.py`
+instead, which reads K/V block by block straight from the cache.
 
 Slot invariant (matches the scheduler's accounting): before every step, a sequence owns
 slots for positions 0..num_tokens-1. Prefill writes K/V for every token it is given; decode
@@ -38,6 +39,7 @@ import torch.nn.functional as F
 from .block_manager import BlockManager
 from .cuda_graph import DecodeGraphs, default_batch_sizes
 from .model import GPT, expand_kv, gather_rows
+from .paged_attention import BACKENDS, paged_attention
 from .qwen2 import Qwen2
 from .scheduler import Batch, Scheduler
 from .sequence import Sequence
@@ -144,7 +146,12 @@ class PagedKVCache:
 class ModelRunner:
     def __init__(self, model: Model, cache: PagedKVCache, temperature: float = 0.0,
                  top_k: int | None = None, seed: int = 0,
-                 decode_graphs: DecodeGraphs | None = None):
+                 decode_graphs: DecodeGraphs | None = None, attn_backend: str = "torch"):
+        if attn_backend not in BACKENDS:
+            raise ValueError(f"unknown attn_backend {attn_backend!r}; expected one of {BACKENDS}")
+        if attn_backend != "torch" and decode_graphs is not None:
+            # graph decode has its own fixed-shape gather (cuda_graph.py); not wired to the kernel
+            raise ValueError("decode_graphs only supports attn_backend='torch' for now")
         if cache.device != model.wte.weight.device:
             raise ValueError(f"KV cache is on {cache.device} but the model is on "
                              f"{model.wte.weight.device}")
@@ -153,6 +160,7 @@ class ModelRunner:
             raise ValueError("decode_graphs must be built on this runner's model and cache")
         self.model, self.cache = model, cache
         self.graphs, self.num_eager_decodes = decode_graphs, 0
+        self.attn_backend = attn_backend
         self.device = cache.device
         self.temperature, self.top_k = temperature, top_k
         self.seed, self._gen = seed, None
@@ -207,7 +215,9 @@ class ModelRunner:
 
     @torch.no_grad()
     def decode(self, seqs: list[Sequence]) -> torch.Tensor:
-        """One token for each sequence, batched, attending over K/V gathered via block tables."""
+        """One token for each sequence, batched, attending over K/V read via block tables."""
+        if self.attn_backend != "torch":
+            return self._decode_paged(seqs)
         m = self.model
         dev, b = self.device, len(seqs)
         # lengths and gather indices are built host-side: reading them back from the device
@@ -229,6 +239,30 @@ class ModelRunner:
             kk, vv = expand_kv(kk, m.cfg).transpose(1, 2), expand_kv(vv, m.cfg).transpose(1, 2)
             y = F.scaled_dot_product_attention(q[:, :, None, :], kk, vv,
                                                attn_mask=mask[:, None, None, :])
+            x = x + blk.proj(y.reshape(b, -1))
+            x = x + blk.mlp(x)
+        return m.logits(x)
+
+    @torch.no_grad()
+    def _decode_paged(self, seqs: list[Sequence]) -> torch.Tensor:
+        """`decode` through `paged_attention`: block tables go to the kernel as they are, and
+        it reads each K/V row in place, so no gathered [b, t] copy and no expanded GQA heads."""
+        m = self.model
+        dev, b = self.device, len(seqs)
+        lens = [s.num_tokens for s in seqs]
+        tables = [self.cache.bm.tables[s.id] for s in seqs]
+        width = max(map(len, tables))
+        block_tables = torch.tensor([t + [0] * (width - len(t)) for t in tables], device=dev)
+        context_lens = torch.tensor(lens, device=dev)
+        pos = context_lens - 1
+        x, rope = m.embed(torch.tensor([s.tokens[-1] for s in seqs], device=dev), pos)
+        new_slots = torch.tensor([self.cache.slot_list(s, n - 1, n)[0]
+                                  for s, n in zip(seqs, lens, strict=True)], device=dev)
+        for li, blk in enumerate(m.blocks):
+            q, k, v = blk.attn_inputs(x, rope)  # q [b, h, d]; k, v [b, kv_h, d]
+            self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
+            y = paged_attention(q, self.cache.k[li], self.cache.v[li], block_tables,
+                                context_lens, self.cache.bm.block_size, backend=self.attn_backend)
             x = x + blk.proj(y.reshape(b, -1))
             x = x + blk.mlp(x)
         return m.logits(x)
