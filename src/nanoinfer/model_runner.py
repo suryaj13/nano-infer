@@ -45,23 +45,92 @@ from .sequence import Sequence
 Model = GPT | Qwen2
 
 
+KV_DTYPES = (None, "int8")
+
+
+def quantize_int8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric int8 per (token, head): x [..., head_dim] -> (q int8, scale [..., 1]).
+
+    Each head vector gets its own scale, absmax / 127, so an outlier in one token or head
+    doesn't cost precision anywhere else. Rounding error is at most scale / 2 per element;
+    an all-zero vector comes back exactly.
+    """
+    scale = x.abs().amax(dim=-1, keepdim=True).float() / 127.0
+    scale = scale.clamp_min(torch.finfo(torch.float32).tiny)
+    q = torch.round(x.float() / scale).clamp_(-127, 127).to(torch.int8)
+    return q, scale.to(x.dtype)
+
+
+def dequantize_int8(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    return q.to(scale.dtype) * scale
+
+
 class PagedKVCache:
     """K/V for every block, one tensor per layer.
 
     `pad_slot=True` adds one row past the last block that no sequence ever owns: fixed-shape
     decode (`DecodeGraphs`) points its padding rows there, for writes and for masked reads.
+
+    `kv_dtype="int8"` stores K and V as int8 with one scale per (token, head) in the model's
+    dtype: for head_dim 64 a head vector takes 64 bytes plus its scale (68 in all for an fp32
+    model, 66 for bf16) instead of 256 (fp32) or 128 (bf16), so the same memory holds about
+    3.8x or 1.9x the tokens. Values are
+    quantized when written and dequantized when gathered; attention always runs in the model's
+    dtype. Every path (prefill, decode, extend, fixed-shape decode) attends over exactly what
+    is stored, so a chunked or preempted request sees the same K/V as an unchunked one.
+
+    Go through `write` and `gather`; `k`/`v` (and `k_scale`/`v_scale`) are the raw storage.
     """
 
-    def __init__(self, model: Model, bm: BlockManager, pad_slot: bool = False):
+    def __init__(self, model: Model, bm: BlockManager, pad_slot: bool = False,
+                 kv_dtype: str | None = None):
+        if kv_dtype not in KV_DTYPES:
+            raise ValueError(f"kv_dtype must be one of {KV_DTYPES}, got {kv_dtype!r}")
         c = model.cfg
         rows = bm.num_blocks * bm.block_size
         self.pad_slot = rows if pad_slot else None
         shape = (rows + int(pad_slot), c.n_kv_head, c.head_dim)
         w = model.wte.weight
-        self.device = w.device
-        self.k = [torch.zeros(shape, dtype=w.dtype, device=w.device) for _ in range(c.n_layer)]
-        self.v = [torch.zeros(shape, dtype=w.dtype, device=w.device) for _ in range(c.n_layer)]
+        self.device, self.dtype, self.kv_dtype = w.device, w.dtype, kv_dtype
+        store = torch.int8 if kv_dtype == "int8" else w.dtype
+        self.k = [torch.zeros(shape, dtype=store, device=w.device) for _ in range(c.n_layer)]
+        self.v = [torch.zeros(shape, dtype=store, device=w.device) for _ in range(c.n_layer)]
+        self.k_scale = self.v_scale = None
+        if kv_dtype == "int8":
+            sshape = (*shape[:-1], 1)
+            self.k_scale = [torch.zeros(sshape, dtype=w.dtype, device=w.device)
+                            for _ in range(c.n_layer)]
+            self.v_scale = [torch.zeros(sshape, dtype=w.dtype, device=w.device)
+                            for _ in range(c.n_layer)]
         self.bm = bm
+
+    @property
+    def bytes_per_token(self) -> int:
+        """KV bytes one token takes across all layers, scales included."""
+        tensors = [self.k, self.v] + ([self.k_scale, self.v_scale] if self.k_scale else [])
+        return sum(t[0][0].numel() * t[0].element_size() for t in tensors) * len(self.k)
+
+    def write(self, li: int, slots: torch.Tensor, k: torch.Tensor,
+              v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Store k, v [..., n_kv_head, head_dim] at `slots` of layer `li`; returns them as stored.
+
+        In place (an index_put on fixed buffers), so it can be captured in a CUDA graph.
+        """
+        if self.kv_dtype is None:
+            self.k[li][slots], self.v[li][slots] = k, v
+            return k, v
+        (qk, sk), (qv, sv) = quantize_int8(k), quantize_int8(v)
+        self.k[li][slots], self.k_scale[li][slots] = qk, sk
+        self.v[li][slots], self.v_scale[li][slots] = qv, sv
+        return dequantize_int8(qk, sk), dequantize_int8(qv, sv)
+
+    def gather(self, li: int, idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """K and V of layer `li` at cache rows `idx` (any shape), in the model's dtype."""
+        k, v = gather_rows(self.k[li], idx), gather_rows(self.v[li], idx)
+        if self.kv_dtype is None:
+            return k, v
+        return (dequantize_int8(k, gather_rows(self.k_scale[li], idx)),
+                dequantize_int8(v, gather_rows(self.v_scale[li], idx)))
 
     def slots(self, seq: Sequence, start: int, end: int) -> torch.Tensor:
         return torch.tensor(self.slot_list(seq, start, end), device=self.device)
@@ -125,10 +194,9 @@ class ModelRunner:
         mask = (torch.arange(n, device=dev)[None, :] <= pos[:, None]) if start else None
         for li, blk in enumerate(m.blocks):
             q, k, v = blk.attn_inputs(x, rope)
-            self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
+            k, v = self.cache.write(li, new_slots, k, v)
             if start:
-                k = gather_rows(self.cache.k[li], all_slots)
-                v = gather_rows(self.cache.v[li], all_slots)
+                k, v = self.cache.gather(li, all_slots)
             k, v = expand_kv(k, m.cfg), expand_kv(v, m.cfg)
             y = F.scaled_dot_product_attention(q.transpose(0, 1), k.transpose(0, 1),
                                                v.transpose(0, 1), attn_mask=mask,
@@ -156,9 +224,9 @@ class ModelRunner:
         mask = torch.arange(t, device=dev)[None, :] < (pos + 1)[:, None]  # [b, t]
         for li, blk in enumerate(m.blocks):
             q, k, v = blk.attn_inputs(x, rope)  # [b, h, d]
-            self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
-            kk = expand_kv(gather_rows(self.cache.k[li], gather), m.cfg).transpose(1, 2)
-            vv = expand_kv(gather_rows(self.cache.v[li], gather), m.cfg).transpose(1, 2)
+            self.cache.write(li, new_slots, k, v)
+            kk, vv = self.cache.gather(li, gather)
+            kk, vv = expand_kv(kk, m.cfg).transpose(1, 2), expand_kv(vv, m.cfg).transpose(1, 2)
             y = F.scaled_dot_product_attention(q[:, :, None, :], kk, vv,
                                                attn_mask=mask[:, None, None, :])
             x = x + blk.proj(y.reshape(b, -1))
@@ -204,11 +272,11 @@ class ModelRunner:
         mask = torch.arange(t, device=dev)[None, None, :] <= qpos[:, :, None]  # [b, q, t]
         for li, blk in enumerate(m.blocks):
             q, k, v = blk.attn_inputs(x, rope)  # [N, h, d]
-            self.cache.k[li][new_slots], self.cache.v[li][new_slots] = k, v
+            self.cache.write(li, new_slots, k, v)
             qq = q.new_zeros(b, q_len, *q.shape[1:])
             qq[row, col] = q
-            kk = expand_kv(gather_rows(self.cache.k[li], gather), m.cfg).transpose(1, 2)
-            vv = expand_kv(gather_rows(self.cache.v[li], gather), m.cfg).transpose(1, 2)
+            kk, vv = self.cache.gather(li, gather)
+            kk, vv = expand_kv(kk, m.cfg).transpose(1, 2), expand_kv(vv, m.cfg).transpose(1, 2)
             y = F.scaled_dot_product_attention(qq.transpose(1, 2), kk, vv,
                                                attn_mask=mask[:, None])  # [b, h, q, d]
             y = y.transpose(1, 2)[row, col]  # back to flat [N, h, d]
@@ -272,7 +340,7 @@ def serve_continuous(model: Model, requests: list[tuple[list[int], int]], max_nu
                      enable_prefix_caching: bool = False, enable_chunked_prefill: bool = False,
                      max_num_batched_tokens: int = 512, stop_tokens: Iterable[int] = (),
                      cuda_graphs: bool = False, max_model_len: int | None = None,
-                     **sampling) -> ServeStats:
+                     kv_dtype: str | None = None, **sampling) -> ServeStats:
     """Serve `requests` (all arriving at t=0) with continuous batching on the paged KV cache.
 
     Records when every token comes out, so latency (time to first token, inter-token
@@ -285,13 +353,15 @@ def serve_continuous(model: Model, requests: list[tuple[list[int], int]], max_nu
     `cuda_graphs=True` decodes through `DecodeGraphs` with vLLM's batch buckets up to
     `max_num_seqs` and a context width of `max_model_len` (default: the longest request). On a GPU
     each bucket is captured as a CUDA graph; elsewhere the same fixed-shape path runs eagerly.
+
+    `kv_dtype="int8"` stores the KV cache quantized (see `PagedKVCache`).
     """
     stop = frozenset(stop_tokens)
     bm = BlockManager(num_blocks, block_size, enable_prefix_caching=enable_prefix_caching)
     sched = Scheduler(bm, max_num_seqs=max_num_seqs, max_prefill_tokens=4096,
                       enable_chunked_prefill=enable_chunked_prefill,
                       max_num_batched_tokens=max_num_batched_tokens)
-    cache = PagedKVCache(model, bm, pad_slot=cuda_graphs)
+    cache = PagedKVCache(model, bm, pad_slot=cuda_graphs, kv_dtype=kv_dtype)
     graphs = None
     if cuda_graphs:
         graphs = DecodeGraphs(model, cache, max_model_len or max(len(p) + n for p, n in requests),
@@ -329,13 +399,13 @@ def serve_continuous(model: Model, requests: list[tuple[list[int], int]], max_nu
 
 def serve_static(model: Model, requests: list[tuple[list[int], int]], batch_size: int = 32,
                  block_size: int = 16, stop_tokens: Iterable[int] = (),
-                 **sampling) -> ServeStats:
+                 kv_dtype: str | None = None, **sampling) -> ServeStats:
     """HF-generate-style static batching: a group runs until its longest request finishes,
     and finished rows keep occupying (and computing in) the batch."""
     stop = frozenset(stop_tokens)
     max_tokens = max(len(p) + n for p, n in requests)
     bm = BlockManager(batch_size * -(-max_tokens // block_size) + batch_size, block_size)
-    runner = ModelRunner(model, PagedKVCache(model, bm), **sampling)
+    runner = ModelRunner(model, PagedKVCache(model, bm, kv_dtype=kv_dtype), **sampling)
     outputs, reasons, tokens, passes = {}, {}, 0, 0
     t0 = time.perf_counter()
     for g in range(0, len(requests), batch_size):

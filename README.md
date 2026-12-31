@@ -166,6 +166,34 @@ Batching makes everything faster (plain decoding goes from 1,176 to 6,876 tokens
 python scripts/bench_spec_serving.py --requests 32 --tokens 128 --batch 1 8 32 --drafts trained 3 --ks 1 2 4
 ```
 
+## int8 KV cache
+
+`serve_continuous(..., kv_dtype="int8")` (also `serve_static`, or `PagedKVCache(model, bm, kv_dtype="int8")`) stores K and V as int8 with one scale per (token, head): the scale is that head vector's absmax / 127, so an outlier in one token or head costs no precision anywhere else, and each element is off by at most half a step. Values are quantized on write and dequantized on gather; attention still runs in the model's dtype. Every path (prefill, decode, ragged `extend`, fixed-shape decode) attends over exactly what the cache stores, even the tokens a prefill just computed, so with int8 on, continuous, static, chunked, preempted, prefix-cached and CUDA-graph-bucketed serving still agree token for token. `tests/test_kv_quant.py` checks that, plus the error bound, zero vectors, per-head isolation, bf16 scales and byte counts.
+
+Memory per cached token, from `PagedKVCache.bytes_per_token`:
+
+| model | full precision | int8 + scales | ratio |
+|---|---|---|---|
+| this 0.8M GPT (fp32, head_dim 32) | 4,096 B | 1,152 B | 3.56x |
+| Qwen2.5-0.5B shape (bf16, 2 K/V heads x 64) | 12,288 B | 6,336 B | 1.94x |
+
+Same trained GPT, the 64 `bench_serving.py` requests (4,219 output tokens), batch 32, seed 0, median of 3 runs on 2 threads of an Intel Xeon @ 2.30GHz cloud CPU:
+
+| | fp32 cache | int8 cache |
+|---|---|---|
+| held-out loss, nats/char (64 windows x 256 chars, every read through the cache) | 1.53042 | 1.53035 |
+| greedy outputs identical to fp32 | - | 40 / 64 (79.6% of tokens before the first difference, on average) |
+| **4 MiB KV budget: blocks** | 64 | **227** |
+| 4 MiB budget: preemptions / prefill tokens run | 52 / 6,952 | **0 / 3,499** |
+| 4 MiB budget: tokens/sec | 4,553 | 4,613 |
+| memory to spare (1,024 blocks): tokens/sec | 6,597 | 4,799 |
+
+**Quality is unchanged at this scale** (the loss difference is 0.00007 nats/char, in int8's favour, which is noise). Greedy char-level text diverges somewhere in about a third of the requests: one flipped argmax among near-tied characters changes everything after it, and that's what the table shows, not a loss of quality. **Under a memory budget, int8 holds 3.5x the blocks, so 32 requests run with no preemption and half the prefill recompute.** On this CPU that only breaks even on wall-clock, because quantizing on write and dequantizing on every gather cost about a quarter of throughput when memory isn't the limit (the last row). Wall-clock on this shared 2-core box varies by up to ~30% between runs; preemptions, prefill tokens and the loss are deterministic. On a GPU, where decode is bound by reading the cache, int8 also halves the bytes read per step, but I haven't measured that.
+
+```bash
+python scripts/bench_kv_quant.py --requests 64 --batch 32 --budget-kib 4096
+```
+
 ## how it works
 
 ```mermaid
@@ -220,6 +248,7 @@ The built site in `docs/` is committed, so rebuild before pushing a change to `w
 - [ ] paged attention kernel (Triton first, then CUDA)
 - [x] prefix caching with ref-counted shared blocks
 - [x] chunked prefill to stop long prompts from stalling decode
+- [x] int8 KV cache (per-token, per-head scales), exact across every serving path
 - [ ] speculative decoding
   - done: greedy draft-and-verify for one sequence on the paged KV cache, exact against the target's own greedy output; layer-skip and trained drafts; acceptance, tokens per target pass and CPU tokens/sec measured
   - done: sampled speculation (temperature, top-k) that keeps the target's distribution, checked by exact enumeration
