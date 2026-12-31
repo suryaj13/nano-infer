@@ -1,0 +1,82 @@
+{
+  "threads": 2,
+  "hardware": "cloud CPU, PyTorch, no GPU",
+  "model": {
+    "params": 801664,
+    "steps": 5200,
+    "ctx": 256,
+    "val_loss": 1.5507,
+    "train_loss": 1.3214,
+    "dataset": "tinyshakespeare"
+  },
+  "bytes_per_token": {
+    "tiny_gpt_fp32": {
+      "fp32": 4096,
+      "int8": 1152,
+      "ratio": 3.56
+    },
+    "qwen2.5_0.5b_bf16": {
+      "int8": 6336,
+      "ratio": 1.94,
+      "bf16": 12288
+    }
+  },
+  "val_loss": {
+    "fp32": 1.53042,
+    "int8": 1.53035,
+    "windows": 64,
+    "ctx": 256,
+    "chunk": 32,
+    "delta": -7e-05,
+    "ppl_ratio": 0.99993
+  },
+  "greedy": {
+    "requests": 64,
+    "identical_outputs": 40,
+    "mean_matching_prefix": 0.7956,
+    "output_tokens": 4219
+  },
+  "fixed_budget": {
+    "budget_kib": 4096,
+    "requests": 64,
+    "max_num_seqs": 32,
+    "repeats": 3,
+    "rows": [
+      {
+        "kv": "fp32",
+        "blocks": 64,
+        "tokens_capacity": 1024,
+        "preemptions": 52,
+        "prefill_tokens": 6952,
+        "seconds": 0.93,
+        "tok_per_s": 4553.3
+      },
+      {
+        "kv": "int8",
+        "blocks": 227,
+        "tokens_capacity": 3632,
+        "preemptions": 0,
+        "prefill_tokens": 3499,
+        "seconds": 0.91,
+        "tok_per_s": 4612.6
+      }
+    ]
+  },
+  "ample_memory": {
+    "num_blocks": 1024,
+    "rows": [
+      {
+        "kv": "fp32",
+        "seconds": 0.64,
+        "tok_per_s": 6596.7,
+        "preemptions": 0
+      },
+      {
+        "kv": "int8",
+        "seconds": 0.88,
+        "tok_per_s": 4798.9,
+        "preemptions": 0
+      }
+    ]
+  }
+}
