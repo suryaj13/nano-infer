@@ -16,6 +16,8 @@ jobs:
       - run: pip install triton
       - run: pip install -e ".[dev]"
       - run: ruff check .
+      # tests/test_qwen2.py uses transformers' Qwen2 as the reference implementation
+      - run: pip install transformers safetensors
       - run: pytest -q
 
   web:

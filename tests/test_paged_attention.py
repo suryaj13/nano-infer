@@ -14,6 +14,7 @@ os.environ.setdefault("TRITON_INTERPRET", "1")  # must be set before the kernel 
 from nanoinfer.model import GPT, GPTConfig
 from nanoinfer.model_runner import generate_naive, serve_continuous
 from nanoinfer.paged_attention import paged_attention
+from nanoinfer.qwen2 import Qwen2, Qwen2Config
 
 try:
     import triton  # noqa: F401
@@ -44,8 +45,11 @@ def _scatter(lens, block_size, num_blocks, h, d, seed=0):
 
 
 def _expected(q, contig):
+    """Plain softmax attention per sequence; K/V heads repeated for grouped-query attention."""
     out = []
     for i, (k, v) in enumerate(contig):
+        groups = q.shape[1] // k.shape[1]
+        k, v = k.repeat_interleave(groups, dim=1), v.repeat_interleave(groups, dim=1)
         att = torch.softmax(torch.einsum("hd,thd->ht", q[i], k) / q.shape[-1] ** 0.5, -1)
         out.append(torch.einsum("ht,thd->hd", att, v))
     return torch.stack(out)
@@ -60,6 +64,16 @@ def test_matches_contiguous_attention(backend, block_size, head_dim):
     q = torch.randn(len(lens), 3, head_dim, generator=torch.Generator().manual_seed(1))
     got = paged_attention(q, k_cache, v_cache, tables, torch.tensor(lens), block_size,
                           backend=backend)
+    torch.testing.assert_close(got, _expected(q, contig), atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("n_head,n_kv_head", [(4, 2), (6, 1), (4, 4)])
+def test_grouped_query_attention(backend, n_head, n_kv_head):
+    lens = [2, 9, 30]
+    k_cache, v_cache, tables, contig = _scatter(lens, 8, 16, n_kv_head, 16, seed=7)
+    q = torch.randn(len(lens), n_head, 16, generator=torch.Generator().manual_seed(8))
+    got = paged_attention(q, k_cache, v_cache, tables, torch.tensor(lens), 8, backend=backend)
     torch.testing.assert_close(got, _expected(q, contig), atol=1e-5, rtol=1e-5)
 
 
@@ -89,6 +103,21 @@ def test_serving_with_triton_backend_matches_naive():
         assert stats.outputs[i] == generate_naive(model, p, n), i
 
 
+@needs_triton
+def test_qwen2_gqa_serving_with_triton_backend_matches_naive():
+    # 4 query heads share 2 K/V heads: the kernel reads the shared head in place, no expansion
+    torch.manual_seed(0)
+    cfg = Qwen2Config(vocab_size=64, n_layer=2, n_head=4, n_kv_head=2, n_embd=32, n_inner=64)
+    model = Qwen2(cfg).eval()
+    g = torch.Generator().manual_seed(6)
+    reqs = [(torch.randint(0, 64, (int(torch.randint(3, 25, (1,), generator=g)),),
+                           generator=g).tolist(), 10) for _ in range(4)]
+    stats = serve_continuous(model, reqs, max_num_seqs=3, num_blocks=32, block_size=8,
+                             attn_backend="triton")
+    for i, (p, n) in enumerate(reqs):
+        assert stats.outputs[i] == generate_naive(model, p, n), i
+
+
 def test_empty_batch():
     k = torch.zeros(16, 2, 4)
     out = paged_attention(torch.zeros(0, 2, 4), k, k, torch.zeros(0, 1, dtype=torch.long),
@@ -99,7 +128,7 @@ def test_empty_batch():
 @pytest.mark.parametrize("case,match", [
     ("zero_len", "at least one token"),
     ("past_table", "past the end"),
-    ("bad_block_size", "multiple of"),
+    ("bad_block_size", "block_size must be positive"),
     ("head_mismatch", "don't match"),
     ("kv_mismatch", "!="),
     ("backend", "unknown backend"),
@@ -112,7 +141,7 @@ def test_rejects_bad_inputs(case, match):
     elif case == "past_table":
         lens = torch.tensor([3, 17])  # 2 blocks of 8 hold at most 16 tokens
     elif case == "bad_block_size":
-        bs = 5
+        bs = 0
     elif case == "head_mismatch":
         q = torch.zeros(2, 3, 4)
     elif case == "kv_mismatch":
@@ -127,3 +156,10 @@ def test_runner_rejects_unknown_backend():
     model = GPT(GPTConfig(vocab_size=10, block_size=16, n_layer=1, n_head=1, n_embd=8))
     with pytest.raises(ValueError, match="attn_backend"):
         serve_continuous(model, [([1, 2], 1)], num_blocks=4, block_size=4, attn_backend="flash")
+
+
+def test_runner_rejects_triton_with_cuda_graphs():
+    model = GPT(GPTConfig(vocab_size=10, block_size=16, n_layer=1, n_head=1, n_embd=8))
+    with pytest.raises(ValueError, match="decode_graphs"):
+        serve_continuous(model, [([1, 2], 1)], num_blocks=4, block_size=4, cuda_graphs=True,
+                         attn_backend="triton")

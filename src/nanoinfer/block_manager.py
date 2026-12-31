@@ -111,6 +111,10 @@ class BlockManager:
     def can_append(self, seq: Sequence) -> bool:
         return not self.needs_new_block(seq) or self.num_free > 0
 
+    def can_reserve(self, seq: Sequence, num_tokens: int) -> bool:
+        """True if `reserve(seq, num_tokens)` would succeed right now."""
+        return self.blocks_needed(num_tokens) - len(self.tables[seq.id]) <= self.num_free
+
     def slot(self, seq: Sequence, pos: int) -> int:
         """Physical slot index for token position `pos` (what the attention kernel reads)."""
         block = self.tables[seq.id][pos // self.block_size]
@@ -175,6 +179,18 @@ class BlockManager:
         if self.needs_new_block(seq):
             if not self.num_free:
                 raise OutOfBlocks(f"seq {seq.id} needs a block, none free")
+            self.tables[seq.id].append(self._take_free())
+
+    def reserve(self, seq: Sequence, num_tokens: int) -> None:
+        """Grow `seq`'s table to cover positions 0..num_tokens-1, ahead of its real length.
+
+        Speculative decoding writes K/V for draft tokens that may be rejected, so it needs
+        slots past `seq.num_tokens`. All-or-nothing: on OutOfBlocks the table is unchanged.
+        """
+        need = self.blocks_needed(num_tokens) - len(self.tables[seq.id])
+        if need > self.num_free:
+            raise OutOfBlocks(f"seq {seq.id} needs {need} blocks, {self.num_free} free")
+        for _ in range(need):
             self.tables[seq.id].append(self._take_free())
 
     def free(self, seq: Sequence) -> None:

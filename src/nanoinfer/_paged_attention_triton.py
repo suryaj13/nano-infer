@@ -1,7 +1,8 @@
 """Triton kernel behind ``paged_attention(..., backend="triton")``. Imported lazily.
 
-Grid: one program per (sequence, head). A program holds its query vector in registers and
-walks the sequence's block table one KV block at a time:
+Grid: one program per (sequence, query head). A program holds its query vector in registers
+and walks the sequence's block table one KV block at a time, reading the K/V head its query
+head shares (``head // GROUPS``):
 
     for each logical block j < ceil(context_len / block_size):
         phys = block_tables[seq, j]
@@ -27,11 +28,12 @@ import triton.language as tl
 def _paged_decode_kernel(
     Q, K, V, O, BT, LENS, scale,
     stride_qb, stride_qh, stride_kt, stride_kh, stride_bt, stride_ob, stride_oh,
-    HEAD_DIM: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+    GROUPS: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_SIZE: tl.constexpr,
     BLOCK_D: tl.constexpr, BLOCK_T: tl.constexpr,
 ):
     seq = tl.program_id(0)
     head = tl.program_id(1)
+    kv_head = head // GROUPS  # grouped-query attention: consecutive query heads share K/V
     ctx = tl.load(LENS + seq)
 
     d = tl.arange(0, BLOCK_D)
@@ -48,7 +50,7 @@ def _paged_decode_kernel(
     for j in range(tl.cdiv(ctx, BLOCK_SIZE)):
         phys = tl.load(BT + seq * stride_bt + j).to(tl.int64)
         valid = t_ok & (j * BLOCK_SIZE + t < ctx)
-        rows = (phys * BLOCK_SIZE + t)[:, None] * stride_kt + head * stride_kh + d[None, :]
+        rows = (phys * BLOCK_SIZE + t)[:, None] * stride_kt + kv_head * stride_kh + d[None, :]
         tile_ok = valid[:, None] & d_ok[None, :]
 
         k = tl.load(K + rows, mask=tile_ok, other=0.0).to(tl.float32)  # [BLOCK_T, BLOCK_D]
@@ -81,7 +83,7 @@ def launch(q: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor,
         q, k_cache, v_cache, out, block_tables, context_lens, scale,
         q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1),
         block_tables.stride(0), out.stride(0), out.stride(1),
-        HEAD_DIM=dim, BLOCK_SIZE=block_size,
+        GROUPS=h // k_cache.shape[1], HEAD_DIM=dim, BLOCK_SIZE=block_size,
         BLOCK_D=triton.next_power_of_2(dim), BLOCK_T=triton.next_power_of_2(block_size),
     )
     return out
