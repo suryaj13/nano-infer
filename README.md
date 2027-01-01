@@ -194,6 +194,53 @@ Same trained GPT, the 64 `bench_serving.py` requests (4,219 output tokens), batc
 python scripts/bench_kv_quant.py --requests 64 --batch 32 --budget-kib 4096
 ```
 
+## online serving: requests that arrive over time
+
+Every table above hands the engine all its requests at t=0. A server doesn't get that: requests arrive while others are mid-stream, and clients disconnect. `LLMEngine` (`engine.py`) is the same scheduler, block manager and runner behind an incremental API, like the `LLMEngine` under vLLM's server: `add_request(prompt, max_new_tokens)` between any two steps, `step()` runs one forward pass and returns the new token for each request that produced one, and `abort(id)` frees a request's batch slot and KV blocks right away, whether it was waiting, halfway through a chunked prefill or decoding. With prefix caching, the blocks an aborted request already prefilled stay findable, as after a normal finish. `tests/test_engine.py` checks that requests added one every few steps (also with chunked prefill, prefix caching and preemption) stream exactly the naive greedy output, that adding everything at once reproduces `serve_continuous` step for step, that an abort in each of the three states leaves every block free and the other requests exact, and that bad requests (empty prompt, zero budget, duplicate id, too big for the cache) are refused.
+
+`scripts/bench_online.py` replays one seeded Poisson arrival trace in real time and measures latency from each request's arrival, so queueing counts. The `bench_serving.py` request mix (64 requests, 4,219 output tokens), trained GPT, greedy, seed 0, median of 3 runs on 2 threads of an Intel Xeon @ 2.10GHz cloud CPU; every run's outputs are checked against `serve_continuous` first:
+
+| arrival rate | policy | TTFT p50 | TTFT p99 | ITL p50 | ITL p99 | mean end-to-end | tokens/sec |
+|---|---|---|---|---|---|---|---|
+| 8 req/s | one at a time | 4.1 ms | 146.7 ms | 0.87 ms | 1.87 ms | 0.079 s | 450 |
+| 8 req/s | continuous, batch 16 | 3.4 ms | 5.8 ms | 0.92 ms | 2.61 ms | 0.070 s | 450 |
+| 16 req/s | one at a time | 24.9 ms | 167.3 ms | 0.85 ms | 1.20 ms | 0.110 s | 892 |
+| 16 req/s | continuous, batch 16 | 2.9 ms | 4.3 ms | 1.03 ms | 2.65 ms | 0.073 s | 888 |
+| 32 req/s | one at a time | 801.7 ms | 1,464.2 ms | 0.86 ms | 1.20 ms | 0.807 s | 1,093 |
+| 32 req/s | continuous, batch 16 | 2.9 ms | 5.7 ms | 1.28 ms | 4.03 ms | 0.093 s | 1,751 |
+| 64 req/s | one at a time | 1,373.3 ms | 2,482.4 ms | 0.85 ms | 1.20 ms | 1.312 s | 1,124 |
+| 64 req/s | continuous, batch 16 | 3.1 ms | 6.6 ms | 2.06 ms | 6.60 ms | 0.157 s | 3,222 |
+
+**Below capacity the two policies deliver the same throughput (it's just the arrival rate); the difference is the tail.** One at a time makes a request that lands behind a long one wait for it, so TTFT p99 is already 147 ms at 8 req/s. Past about 17 req/s (one-at-a-time tops out near 1,100 tokens/sec here, at ~66 tokens a request) its queue grows without bound: median TTFT goes to 0.8 s and then 1.4 s. Continuous batching keeps TTFT p99 under 7 ms at every rate because a new request joins the next step. What it pays is inter-token latency: each step carries more sequences, so ITL p99 goes from 1.2 ms to 6.6 ms at 64 req/s. That trade (a slightly slower stream for everyone instead of a long wait for some) is the whole point of continuous batching, and the all-at-t=0 tables can't show it.
+
+```bash
+python scripts/bench_online.py --requests 64 --rates 8 16 32 64 --batch 16
+```
+
+### an OpenAI-compatible server on top
+
+```bash
+pip install -e ".[serve]"
+nanoinfer-serve --model models/tiny-shakespeare.pt --port 8000
+curl -N localhost:8000/v1/completions -H 'content-type: application/json' \
+     -d '{"prompt": "ROMEO:", "max_tokens": 64, "stream": true}'
+```
+
+`server.py` puts `/v1/completions` (OpenAI's request and response shape, `stream: true` for server-sent events), `/v1/models` and `/health` on `LLMEngine`. One background task owns the engine: it applies queued adds and aborts between steps and runs each `step()` in a worker thread, so the event loop keeps taking connections during a forward pass, and HTTP handlers never touch the engine mid-step. Every client in flight shares each forward pass. When a streaming client disconnects, its generator is closed, the request is aborted, and the slot and KV blocks go to the next request. Sampling is set for the whole server; a request asking for another temperature, or for `n > 1`, gets a 400 instead of being silently served with different settings. `tests/test_server.py` checks completions and streams against naive greedy, 8 concurrent clients decoded together with exact outputs, stop tokens, 400s for bad requests, and an abort on disconnect both through the generator and over a real socket with uvicorn.
+
+What HTTP costs, measured: 32 requests (the `bench_serving.py` mix, 2,230 output tokens), all started at once, batch 16, median of 3 on 2 threads of an Intel Xeon @ 2.10GHz cloud CPU. The server runs in its own process with one streaming client per request; outputs are checked to be identical:
+
+| path | tokens/sec | TTFT p50 | TTFT max | engine steps |
+|---|---|---|---|---|
+| `LLMEngine`, in process | 3,948 | 39.0 ms | 247.5 ms | 223 |
+| HTTP + SSE, server in its own process | 1,838 | 149.0 ms | 515.8 ms | 228 |
+
+Less than half the throughput, but most of that isn't the server. A py-spy profile of the server process under the same load (200 Hz, 3 runs) puts 674 samples in `engine.step` and 117 in the event loop's own work (HTTP, JSON, SSE writes), so serving adds about 15% on the server side. The rest is this 2-vCPU box running 32 Python streaming clients next to the server: each engine step took about twice as long as in the direct run because the clients compete for the same two cores. On a real deployment the clients are elsewhere; I haven't measured that.
+
+```bash
+python scripts/bench_server.py --requests 32 --batch 16
+```
+
 ## how it works
 
 ```mermaid
@@ -212,6 +259,8 @@ flowchart LR
 - **`block_manager.py`**: KV memory is split into fixed blocks. Each sequence gets a block table, and grabs a new block only when a token crosses a block boundary. No max-length reservation means almost no fragmentation.
 - **prefix caching** (in `block_manager.py`): chained block hashes, ref-counted shared blocks, LRU eviction of unreferenced cached blocks; the model runner prefills only the uncached suffix.
 - **`scheduler.py`**: prefill-first continuous batching. Finished sequences leave every step. When decode runs out of blocks, the newest sequence gets preempted and requeued for recompute. Optional chunked prefill: decodes first, then prefill chunks under a per-step token budget.
+- **`engine.py`**: `LLMEngine`, the online API over the scheduler and runner: `add_request`, `step` (returns streamed tokens), `abort`. `Scheduler.abort` removes a sequence from wherever it is and frees its blocks.
+- **`server.py`**: the OpenAI-compatible HTTP server: an asyncio task drives `LLMEngine`, handlers stream tokens as server-sent events, a disconnect aborts the request.
 - **`simulate.py`**: a model-free comparison against static batching.
 - **`model.py` / `model_runner.py`**: the GPT, and serving it through the paged KV cache (prefill writes K/V for every token, decode gathers K/V through block tables).
 - **`paged_attention.py`**: decode attention over the paged cache, two backends behind one call. `torch` gathers each sequence's K/V into a padded tensor and runs SDPA (the runner's default decode does the same with its faster gather); `triton` is a fused kernel that reads K/V block by block straight from the cache with an online softmax, so no gathered copy is built and GQA heads are never expanded. Select it with `serve_continuous(..., attn_backend="triton")`; not yet combined with `cuda_graphs=True`. Tests run the kernel on CPU with `TRITON_INTERPRET=1` (`pip install -e ".[triton]"`).
@@ -252,6 +301,8 @@ The built site in `docs/` is committed, so rebuild before pushing a change to `w
 - [x] prefix caching with ref-counted shared blocks
 - [x] chunked prefill to stop long prompts from stalling decode
 - [x] int8 KV cache (per-token, per-head scales), exact across every serving path
+- [x] online engine: requests added and aborted mid-run (`LLMEngine`), latency under Poisson arrivals
+- [x] OpenAI-compatible streaming HTTP server on `LLMEngine` (`/v1/completions`, SSE, abort on disconnect)
 - [ ] speculative decoding
   - done: greedy draft-and-verify for one sequence on the paged KV cache, exact against the target's own greedy output; layer-skip and trained drafts; acceptance, tokens per target pass and CPU tokens/sec measured
   - done: sampled speculation (temperature, top-k) that keeps the target's distribution, checked by exact enumeration

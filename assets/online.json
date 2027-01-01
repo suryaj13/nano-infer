@@ -1,0 +1,105 @@
+{
+  "requests": 64,
+  "batch": 16,
+  "threads": 2,
+  "seed": 0,
+  "repeats": 3,
+  "model": {
+    "params": 801664,
+    "steps": 5200,
+    "ctx": 256,
+    "val_loss": 1.5507,
+    "train_loss": 1.3214,
+    "dataset": "tinyshakespeare"
+  },
+  "rows": [
+    {
+      "rate": 8.0,
+      "policy": "one at a time",
+      "ttft_p50_ms": 4.1,
+      "ttft_p99_ms": 146.7,
+      "itl_p50_ms": 0.87,
+      "itl_p99_ms": 1.87,
+      "e2e_mean_s": 0.079,
+      "tok_per_s": 449.6,
+      "steps": 4219
+    },
+    {
+      "rate": 8.0,
+      "policy": "continuous, batch 16",
+      "ttft_p50_ms": 3.4,
+      "ttft_p99_ms": 5.8,
+      "itl_p50_ms": 0.92,
+      "itl_p99_ms": 2.61,
+      "e2e_mean_s": 0.07,
+      "tok_per_s": 449.7,
+      "steps": 3638
+    },
+    {
+      "rate": 16.0,
+      "policy": "one at a time",
+      "ttft_p50_ms": 24.9,
+      "ttft_p99_ms": 167.3,
+      "itl_p50_ms": 0.85,
+      "itl_p99_ms": 1.2,
+      "e2e_mean_s": 0.11,
+      "tok_per_s": 892.5,
+      "steps": 4219
+    },
+    {
+      "rate": 16.0,
+      "policy": "continuous, batch 16",
+      "ttft_p50_ms": 2.9,
+      "ttft_p99_ms": 4.3,
+      "itl_p50_ms": 1.03,
+      "itl_p99_ms": 2.65,
+      "e2e_mean_s": 0.073,
+      "tok_per_s": 887.7,
+      "steps": 3054
+    },
+    {
+      "rate": 32.0,
+      "policy": "one at a time",
+      "ttft_p50_ms": 801.7,
+      "ttft_p99_ms": 1464.2,
+      "itl_p50_ms": 0.86,
+      "itl_p99_ms": 1.2,
+      "e2e_mean_s": 0.807,
+      "tok_per_s": 1093.4,
+      "steps": 4219
+    },
+    {
+      "rate": 32.0,
+      "policy": "continuous, batch 16",
+      "ttft_p50_ms": 2.9,
+      "ttft_p99_ms": 5.7,
+      "itl_p50_ms": 1.28,
+      "itl_p99_ms": 4.03,
+      "e2e_mean_s": 0.093,
+      "tok_per_s": 1750.7,
+      "steps": 1840
+    },
+    {
+      "rate": 64.0,
+      "policy": "one at a time",
+      "ttft_p50_ms": 1373.3,
+      "ttft_p99_ms": 2482.4,
+      "itl_p50_ms": 0.85,
+      "itl_p99_ms": 1.2,
+      "e2e_mean_s": 1.312,
+      "tok_per_s": 1124.2,
+      "steps": 4219
+    },
+    {
+      "rate": 64.0,
+      "policy": "continuous, batch 16",
+      "ttft_p50_ms": 3.1,
+      "ttft_p99_ms": 6.6,
+      "itl_p50_ms": 2.06,
+      "itl_p99_ms": 6.6,
+      "e2e_mean_s": 0.157,
+      "tok_per_s": 3221.7,
+      "steps": 645
+    }
+  ]
+}
