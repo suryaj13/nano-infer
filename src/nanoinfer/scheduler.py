@@ -202,6 +202,21 @@ class Scheduler:
         self.waiting.appendleft(seq)  # recompute: prompt + generated so far are re-prefilled
         self.num_preemptions += 1
 
+    def abort(self, seq: Sequence) -> None:
+        """Remove `seq` wherever it is (waiting, mid-prefill or decoding) and free its blocks.
+
+        Only call this between steps, never with `seq` inside a batch still being run.
+        """
+        if seq in self.running:
+            self.running.remove(seq)
+            self.blocks.free(seq)
+            self._prefilled.pop(seq.id, None)
+        elif seq in self.waiting:
+            self.waiting.remove(seq)
+        else:
+            raise ValueError(f"seq {seq.id} is not scheduled")
+        seq.status = Status.FINISHED
+
     def update(self, batch: Batch, next_tokens: list[int]) -> list[Sequence]:
         """Feed one sampled token per sequence in `batch.seqs`; returns sequences that finished."""
         return self.update_multi(batch, [[t] for t in next_tokens])
