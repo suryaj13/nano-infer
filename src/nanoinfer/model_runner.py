@@ -41,6 +41,7 @@ from .cuda_graph import DecodeGraphs, default_batch_sizes
 from .model import GPT, expand_kv, gather_rows
 from .paged_attention import BACKENDS, paged_attention
 from .qwen2 import Qwen2
+from .sampling import SamplingParams, sample_rows
 from .scheduler import Batch, Scheduler
 from .sequence import Sequence
 
@@ -318,9 +319,15 @@ class ModelRunner:
             x = x + blk.mlp(x)
         return list(m.logits(x).split(news))
 
-    def sample(self, logits: torch.Tensor) -> list[int]:
+    def sample(self, logits: torch.Tensor, seqs: list[Sequence] | None = None) -> list[int]:
+        """One token per row. If any of `seqs` (one per row) carries its own `SamplingParams`,
+        each row is sampled under its request's params (the runner's for the rest)."""
         if logits.dim() == 1:
             logits = logits[None]
+        if seqs is not None and any(s.sampling is not None for s in seqs):
+            default = SamplingParams(self.temperature, self.top_k)
+            return sample_rows(logits, [s.sampling or default for s in seqs],
+                               [s.gen for s in seqs], self.gen)
         if self.temperature <= 0:
             return logits.argmax(-1).tolist()
         logits = logits / self.temperature
@@ -338,11 +345,11 @@ class ModelRunner:
 
     def step(self, batch: Batch) -> list[int]:
         """Run one scheduler step; returns one token per sequence in `batch.seqs` (same order)."""
-        out = self.sample(self.decode_step(batch.decode)) if batch.decode else []
+        out = self.sample(self.decode_step(batch.decode), batch.decode) if batch.decode else []
         for seq, chunk in zip(batch.prefill, batch.chunks, strict=True):
             logits = self.prefill(seq, chunk.start, chunk.end)
             if chunk.final:  # a partial chunk only fills the cache; nothing to sample yet
-                out += self.sample(logits)
+                out += self.sample(logits, [seq])
         return out
 
 

@@ -12,6 +12,9 @@ the way vLLM's `LLMEngine` sits under its HTTP server:
             print(out.request_id, out.token, out.finished)
     engine.abort(rid)                      # free its slot and KV blocks at any point
 
+Each request may carry its own `SamplingParams` (temperature, top-k, top-p, seed); greedy and
+sampled requests share the same forward passes.
+
 `add_request` and `abort` may be called between any two `step` calls. A request added
 mid-run joins the next step (continuous batching), and an aborted one gives its batch slot
 and blocks back right away, whether it was still waiting, mid-prefill or decoding.
@@ -24,6 +27,7 @@ from dataclasses import dataclass
 
 from .block_manager import BlockManager
 from .model_runner import Model, ModelRunner, PagedKVCache
+from .sampling import SamplingParams
 from .scheduler import Scheduler
 from .sequence import Sequence
 
@@ -42,7 +46,8 @@ class LLMEngine:
     """Incremental continuous batching over the paged KV cache.
 
     Takes the same knobs as `serve_continuous` (batch slots, cache size, prefix caching,
-    chunked prefill, int8 KV, sampling). Sampling settings apply to every request.
+    chunked prefill, int8 KV, sampling). The sampling keywords are the default for requests
+    added without their own `SamplingParams`.
     """
 
     def __init__(self, model: Model, max_num_seqs: int = 32, num_blocks: int = 512,
@@ -64,8 +69,12 @@ class LLMEngine:
         self.num_steps = 0
 
     def add_request(self, prompt: list[int], max_new_tokens: int,
-                    request_id: str | None = None) -> str:
+                    request_id: str | None = None,
+                    sampling: SamplingParams | None = None) -> str:
         """Queue a request; it joins the batch at the next `step`. Returns its id.
+
+        `sampling` overrides the engine's sampling settings for this request only. With a seed,
+        the request's tokens are the same whatever else is in its batches.
 
         Raises ValueError for an empty prompt, a non-positive token budget, a duplicate id,
         or a request that could never fit in the KV cache (it would wait forever otherwise).
@@ -79,8 +88,11 @@ class LLMEngine:
             self._next_id += 1
         if request_id in self._seqs:
             raise ValueError(f"request {request_id!r} is already running")
+        if sampling is not None and not isinstance(sampling, SamplingParams):
+            raise TypeError(f"sampling must be SamplingParams, got {type(sampling).__name__}")
         seq = Sequence(prompt=list(prompt), max_new_tokens=max_new_tokens,
-                       stop_tokens=self.stop_tokens)
+                       stop_tokens=self.stop_tokens, sampling=sampling,
+                       gen=sampling.generator(self.runner.device) if sampling else None)
         self.scheduler.add(seq)  # raises if it can never fit
         self._seqs[request_id] = seq
         return request_id
