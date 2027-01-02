@@ -226,7 +226,16 @@ curl -N localhost:8000/v1/completions -H 'content-type: application/json' \
      -d '{"prompt": "ROMEO:", "max_tokens": 64, "stream": true}'
 ```
 
-`server.py` puts `/v1/completions` (OpenAI's request and response shape, `stream: true` for server-sent events), `/v1/models` and `/health` on `LLMEngine`. One background task owns the engine: it applies queued adds and aborts between steps and runs each `step()` in a worker thread, so the event loop keeps taking connections during a forward pass, and HTTP handlers never touch the engine mid-step. Every client in flight shares each forward pass. When a streaming client disconnects, its generator is closed, the request is aborted, and the slot and KV blocks go to the next request. Sampling is set for the whole server; a request asking for another temperature, or for `n > 1`, gets a 400 instead of being silently served with different settings. `tests/test_server.py` checks completions and streams against naive greedy, 8 concurrent clients decoded together with exact outputs, stop tokens, 400s for bad requests, and an abort on disconnect both through the generator and over a real socket with uvicorn.
+`server.py` puts `/v1/completions` (OpenAI's request and response shape, `stream: true` for server-sent events), `/v1/models` and `/health` on `LLMEngine`. One background task owns the engine: it applies queued adds and aborts between steps and runs each `step()` in a worker thread, so the event loop keeps taking connections during a forward pass, and HTTP handlers never touch the engine mid-step. Every client in flight shares each forward pass. When a streaming client disconnects, its generator is closed, the request is aborted, and the slot and KV blocks go to the next request. Each request can set its own `temperature`, `top_p`, `top_k` and `seed` (below); a field it leaves out takes the server's default, and `n > 1` gets a 400 instead of being silently served as one. `tests/test_server.py` checks completions and streams against naive greedy, 8 concurrent clients decoded together with exact outputs, stop tokens, 400s for bad requests, and an abort on disconnect both through the generator and over a real socket with uvicorn.
+
+**Per-request sampling.** `engine.add_request(prompt, n, sampling=SamplingParams(temperature=0.8, top_p=0.9, top_k=50, seed=1))`, or the same fields in the HTTP request body. Greedy and sampled requests share every forward pass: greedy rows take one batched argmax, and each sampled row applies its own temperature, then top-k, then top-p (the smallest most-likely set with mass >= p, renormalised; the most likely token is always kept) and draws one token. A seeded request owns a `torch.Generator` that only its own tokens consume, so its output depends on the seed and the model, not on what else is in its batches. `tests/test_sampling.py` checks the filters against hand-computed distributions, sampled frequencies against the exact distribution, greedy requests staying exact next to sampled ones, and one seeded request giving the same tokens alone, in a batch of 8, under chunked prefill, with prefix caching, and in a 10-block cache that forces preemption and recompute. Top-p sorts the vocabulary, which is slow on a CPU at Qwen's 151,936 tokens, so it looks at the top 512 tokens first and falls back to the full sort only when they don't reach p (same kept set; tested both ways). `python scripts/bench_sampling.py`, 2-thread Xeon @ 2.30GHz, torch 2.16 CPU, temperature 0.8, top_p 0.9, synthetic N(0,1)·scale logits, median of 5×10 calls:
+
+| logits | batch | full sort | top-512 first |
+|---|---:|---:|---:|
+| peaked (scale 4) | 1 | 13.35 ms | 4.01 ms |
+| peaked (scale 4) | 8 | 103.25 ms | 31.27 ms |
+| flat (scale 1, falls back) | 1 | 13.20 ms | 14.01 ms |
+| flat (scale 1, falls back) | 8 | 106.41 ms | 112.33 ms |
 
 What HTTP costs, measured: 32 requests (the `bench_serving.py` mix, 2,230 output tokens), all started at once, batch 16, median of 3 on 2 threads of an Intel Xeon @ 2.10GHz cloud CPU. The server runs in its own process with one streaming client per request; outputs are checked to be identical:
 
@@ -303,6 +312,7 @@ The built site in `docs/` is committed, so rebuild before pushing a change to `w
 - [x] int8 KV cache (per-token, per-head scales), exact across every serving path
 - [x] online engine: requests added and aborted mid-run (`LLMEngine`), latency under Poisson arrivals
 - [x] OpenAI-compatible streaming HTTP server on `LLMEngine` (`/v1/completions`, SSE, abort on disconnect)
+- [x] per-request sampling (temperature, top-k, top-p, seed) in one batch, seeded requests independent of their batch
 - [ ] speculative decoding
   - done: greedy draft-and-verify for one sequence on the paged KV cache, exact against the target's own greedy output; layer-skip and trained drafts; acceptance, tokens per target pass and CPU tokens/sec measured
   - done: sampled speculation (temperature, top-k) that keeps the target's distribution, checked by exact enumeration

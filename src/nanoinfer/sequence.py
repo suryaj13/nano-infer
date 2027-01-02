@@ -3,6 +3,7 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass, field
 from enum import Enum, auto
+from typing import Any
 
 _ids = itertools.count()
 
@@ -22,6 +23,10 @@ class Sequence:
     output: list[int] = field(default_factory=list)
     status: Status = Status.WAITING
     finish_reason: str | None = None  # "stop" (sampled a stop token) or "length"
+    # per-request SamplingParams (None = the runner's own settings) and, for a seeded request,
+    # the torch.Generator only its tokens consume
+    sampling: Any = None
+    gen: Any = field(default=None, repr=False)
 
     @property
     def num_tokens(self) -> int:
