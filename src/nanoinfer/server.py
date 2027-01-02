@@ -10,7 +10,8 @@ worker thread (so the event loop keeps accepting connections during a forward pa
 routes every new token to its request's queue. HTTP handlers never touch the engine: they
 queue adds and aborts, which the loop applies between steps, so there are no races with a
 step in flight. Every request in flight shares each forward pass, which is continuous
-batching across HTTP clients. When a streaming client disconnects, its generator is closed,
+batching across HTTP clients, even when they ask for different sampling (temperature, top_p,
+top_k, seed are per request). When a streaming client disconnects, its generator is closed,
 the request is aborted, and its batch slot and KV blocks go to the next request.
 """
 
@@ -27,6 +28,7 @@ from dataclasses import dataclass, field
 from pydantic import BaseModel, Field
 
 from .engine import LLMEngine
+from .sampling import SamplingParams
 
 
 class CompletionRequest(BaseModel):
@@ -37,13 +39,18 @@ class CompletionRequest(BaseModel):
     max_tokens: int = Field(16, ge=1)
     stream: bool = False
     n: int = Field(1, ge=1)
-    temperature: float | None = None
+    # per-request sampling; any field left out takes the server's default (--temperature, greedy)
+    temperature: float | None = Field(None, ge=0)
+    top_p: float | None = Field(None, gt=0, le=1)
+    top_k: int | None = Field(None, ge=1)  # not in OpenAI's API; vLLM accepts it too
+    seed: int | None = None
 
 
 @dataclass
 class _Pending:
     prompt: list[int]
     max_tokens: int
+    sampling: SamplingParams | None = None
     queue: asyncio.Queue = field(default_factory=asyncio.Queue)
     request_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
@@ -73,7 +80,8 @@ class AsyncEngine:
                 pass
             self._task = None
 
-    async def generate(self, prompt: list[int], max_tokens: int
+    async def generate(self, prompt: list[int], max_tokens: int,
+                       sampling: SamplingParams | None = None
                        ) -> AsyncIterator[tuple[int, str | None]]:
         """Yield (token, finish_reason) as tokens are produced; finish_reason is set on the last.
 
@@ -82,7 +90,7 @@ class AsyncEngine:
         """
         self._validate(prompt, max_tokens)
         self.start()
-        req = _Pending(list(prompt), max_tokens)
+        req = _Pending(list(prompt), max_tokens, sampling)
         self._adds.append(req)
         self._wake.set()
         finished = False
@@ -118,7 +126,8 @@ class AsyncEngine:
         self._aborts.clear()
         for req in self._adds:
             try:
-                self.engine.add_request(req.prompt, req.max_tokens, request_id=req.request_id)
+                self.engine.add_request(req.prompt, req.max_tokens, request_id=req.request_id,
+                                        sampling=req.sampling)
             except ValueError as e:
                 req.queue.put_nowait(e)
                 continue
@@ -171,19 +180,26 @@ def create_app(engine: LLMEngine, encode: Callable[[str], list[int]],
     app = FastAPI(title="nano-infer", lifespan=lifespan)
     app.state.engine = aengine
 
-    def _check(req: CompletionRequest) -> list[int]:
+    def _check(req: CompletionRequest) -> tuple[list[int], SamplingParams | None]:
         if req.n != 1:
             raise HTTPException(400, "n > 1 is not supported")
-        if req.temperature is not None and req.temperature != engine.runner.temperature:
-            raise HTTPException(400, f"sampling is set for the whole server (temperature="
-                                     f"{engine.runner.temperature:g}); per-request temperature "
-                                     "is not supported")
         ids = req.prompt if isinstance(req.prompt, list) else encode(req.prompt)
         try:
             aengine._validate(ids, req.max_tokens)
         except ValueError as e:
             raise HTTPException(400, str(e)) from e
-        return ids
+        return ids, _sampling(req)
+
+    def _sampling(req: CompletionRequest) -> SamplingParams | None:
+        """The request's SamplingParams, or None if it sets none (use the server's defaults)."""
+        fields = (req.temperature, req.top_p, req.top_k, req.seed)
+        if all(f is None for f in fields):
+            return None
+        r = engine.runner
+        return SamplingParams(
+            temperature=r.temperature if req.temperature is None else req.temperature,
+            top_k=r.top_k if req.top_k is None else req.top_k,
+            top_p=1.0 if req.top_p is None else req.top_p, seed=req.seed)
 
     def _chunk(cid: str, created: int, text: str, reason: str | None) -> dict:
         return {"id": cid, "object": "text_completion", "created": created, "model": model_name,
@@ -192,18 +208,18 @@ def create_app(engine: LLMEngine, encode: Callable[[str], list[int]],
 
     @app.post("/v1/completions")
     async def completions(req: CompletionRequest):
-        ids = _check(req)
+        ids, sampling = _check(req)
         cid, created = f"cmpl-{uuid.uuid4().hex[:24]}", int(time.time())
         decode = make_decoder()
         if req.stream:
             async def events():
-                async for token, reason in aengine.generate(ids, req.max_tokens):
+                async for token, reason in aengine.generate(ids, req.max_tokens, sampling):
                     yield f"data: {json.dumps(_chunk(cid, created, decode(token), reason))}\n\n"
                 yield "data: [DONE]\n\n"
 
             return StreamingResponse(events(), media_type="text/event-stream")
         parts, reason, n = [], None, 0
-        async for token, reason in aengine.generate(ids, req.max_tokens):
+        async for token, reason in aengine.generate(ids, req.max_tokens, sampling):
             parts.append(decode(token))
             n += 1
         body = _chunk(cid, created, "".join(parts), reason)
@@ -237,7 +253,8 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--max-num-seqs", type=int, default=32)
     p.add_argument("--num-blocks", type=int, default=1024)
-    p.add_argument("--temperature", type=float, default=0.0)
+    p.add_argument("--temperature", type=float, default=0.0,
+                   help="default for requests that don't set their own (0 = greedy)")
     p.add_argument("--enable-prefix-caching", action="store_true")
     a = p.parse_args(argv)
     model, tok, _ = load(a.model)

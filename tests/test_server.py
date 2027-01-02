@@ -123,7 +123,6 @@ def test_stop_tokens_end_the_completion(model):
     ({"prompt": "", "max_tokens": 4}, "at least one token"),
     ({"prompt": "a" * 200, "max_tokens": 400}, "never fit"),
     ({"prompt": "a", "max_tokens": 4, "n": 2}, "n > 1"),
-    ({"prompt": "a", "max_tokens": 4, "temperature": 0.7}, "per-request temperature"),
 ])
 def test_bad_requests_get_400(model, body, needle):
     engine, app = _app(model)
@@ -132,9 +131,36 @@ def test_bad_requests_get_400(model, body, needle):
     assert not engine.has_unfinished
 
 
-def test_invalid_max_tokens_is_422(model):
+@pytest.mark.parametrize("extra", [{"max_tokens": 0}, {"temperature": -1}, {"top_p": 0},
+                                   {"top_p": 1.5}, {"top_k": 0}])
+def test_invalid_fields_are_422(model, extra):
+    engine, app = _app(model)
+    assert asyncio.run(_post(app, {"prompt": "a", "max_tokens": 4, **extra})).status_code == 422
+    assert not engine.has_unfinished
+
+
+def test_per_request_sampling(model):
+    """On a greedy server: a seeded sampled request is reproducible and differs from greedy,
+    temperature 0 and top_k=1 are still greedy, and all of them batch together."""
     _, app = _app(model)
-    assert asyncio.run(_post(app, {"prompt": "a", "max_tokens": 0})).status_code == 422
+    prompt = "hello world"
+    ref = TOK.decode(generate_naive(model, TOK.encode(prompt), 24))
+    hot = {"temperature": 1.5, "seed": 7}
+
+    async def run():
+        bodies = [{"prompt": prompt, "max_tokens": 24, **extra}
+                  for extra in ({}, hot, hot, {"temperature": 0}, {"temperature": 2, "top_k": 1},
+                                {"temperature": 1.5, "seed": 8})]
+        rs = await asyncio.gather(*(_post(app, b) for b in bodies))
+        peak = app.state.engine.peak_running
+        await app.state.engine.stop()
+        return [r.json()["choices"][0]["text"] for r in rs], peak
+
+    (greedy, s1, s2, t0, k1, other), peak = asyncio.run(run())
+    assert greedy == t0 == k1 == ref
+    assert s1 == s2 != ref
+    assert other != s1
+    assert peak > 1  # greedy and sampled requests shared forward passes
 
 
 def test_closing_the_stream_aborts_the_request(model):
